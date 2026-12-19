@@ -1,7 +1,7 @@
 //! Headless CLI mode: run the same install / launch / server pipelines from a
 //! terminal, without the GUI.
 //!
-//! `str-launcher --headless install|launch|server [options]` reuses the exact
+//! `str-launcher --headless install|check|input|launch|server [options]` reuses the exact
 //! pipeline the GUI drives (same Params, same manifest/Undo accounting), which
 //! lets CI exercise the real install path with fixture archives. Every event
 //! is printed to stdout; the exit code is 0 on success, 1 on pipeline failure
@@ -15,18 +15,22 @@ use std::path::PathBuf;
 use crate::str_install::Event;
 
 pub const USAGE: &str = "\
-Usage: str-launcher --headless <install|launch|server> [options]
+Usage: str-launcher --headless <install|check|input|launch|server> [options]
 
 Commands:
   install    Detect Skyrim, download (or use offline archives) and install
              Skyrim Together Reborn with the full platform setup.
+  check      Inspect launch readiness without changing game files.
+  input      Set keyboard and mouse mode, enable controller or restore backup.
   launch     Launch Skyrim Together with the configured compatibility tool.
   server     Download and install the dedicated server (Nexus, falling back
              to the official GitHub release).
 
 Options:
+  --json                   Print the check report as JSON
+  --mode <MODE>            Input command only: keyboard, controller or restore
   --game-dir <PATH>        Skyrim Special Edition folder containing SkyrimSE.exe
-                           (default: auto-detect, else the saved profile)
+                           (default: saved profile, then auto-detect)
   --profile <NAME>         Config profile to use (default: the active one)
   --api-key <KEY>          Nexus API key (not needed with offline archives)
   --offline-str <ZIP>      Skyrim Together Reborn archive for offline install
@@ -40,6 +44,8 @@ pub enum Command {
     #[default]
     Install,
     Launch,
+    Check,
+    Input,
     Server,
 }
 
@@ -53,6 +59,8 @@ pub struct Args {
     pub offline_al: Option<PathBuf>,
     pub offline_server: Option<PathBuf>,
     pub proton: Option<String>,
+    pub json: bool,
+    pub mode: Option<crate::input::Action>,
 }
 
 /// Parse the arguments after `--headless`. Pure and unit-tested; errors carry
@@ -62,12 +70,18 @@ pub fn parse_args<I: Iterator<Item = String>>(args: I) -> Result<Args, String> {
     let mut items = args.peekable();
     let command = items
         .next()
-        .ok_or("missing command (install|launch|server)")?;
+        .ok_or("missing command (install|check|input|launch|server)")?;
     out.command = match command.as_str() {
         "install" => Command::Install,
         "launch" => Command::Launch,
+        "check" => Command::Check,
+        "input" => Command::Input,
         "server" => Command::Server,
-        other => return Err(format!("unknown command \"{other}\" (expected install|launch|server)")),
+        other => {
+            return Err(format!(
+                "unknown command \"{other}\" (expected install|check|input|launch|server)"
+            ))
+        }
     };
     let value_flag = |name: &str| {
         format!(
@@ -90,9 +104,22 @@ pub fn parse_args<I: Iterator<Item = String>>(args: I) -> Result<Args, String> {
             "--offline-server" => {
                 out.offline_server = Some(PathBuf::from(take_value("offline-server")?))
             }
+            "--json" if out.command == Command::Check => out.json = true,
+            "--mode" if out.command == Command::Input => {
+                use crate::input::Action;
+                out.mode = Some(match take_value("mode")?.as_str() {
+                    "keyboard" => Action::Keyboard,
+                    "controller" => Action::Controller,
+                    "restore" => Action::Restore,
+                    _ => return Err("Choose --mode keyboard, controller or restore".into()),
+                });
+            }
             "--proton" => out.proton = Some(take_value("proton")?),
             other => return Err(format!("unknown option \"{other}\"")),
         }
+    }
+    if out.command == Command::Input && out.mode.is_none() {
+        return Err("input needs --mode keyboard, controller or restore".into());
     }
     Ok(out)
 }
@@ -118,7 +145,10 @@ pub fn maybe_run<I: Iterator<Item = String>>(raw: I) -> Option<i32> {
             return Some(2);
         }
     };
-    let runtime = tokio::runtime::Runtime::new().ok()?;
+    let Ok(runtime) = tokio::runtime::Runtime::new() else {
+        eprintln!("Could not start headless mode.");
+        return Some(1);
+    };
     match runtime.block_on(run(args)) {
         Ok(()) => Some(0),
         Err(e) => {
@@ -140,6 +170,56 @@ pub async fn run_with_dirs(args: Args, dirs: &crate::paths::AppDirs) -> Result<(
         Command::Install => {
             let params = build_params(&args, dirs, &cfg)?;
             drive_pipeline(|tx| crate::str_install::run(params, tx)).await
+        }
+        Command::Check => {
+            let params = build_params(&args, dirs, &cfg)?;
+            let dir = &params.game_dir;
+            let game_version =
+                crate::pe_version::file_version(&dir.join("SkyrimSE.exe")).map(|v| v.to_string());
+            let probe = crate::str_install::probe(dir);
+            let checks = crate::checks::run(crate::checks::Input {
+                game_dir: Some(dir),
+                game_version: game_version.as_deref(),
+                str_version: probe.str_version.as_deref(),
+                steam_root: params.steam_root.as_deref(),
+                proton_tool: &params.proton_tool,
+                launch_mode: params.launch_mode,
+            });
+            let ready = checks.iter().all(|c| c.ok);
+            if args.json {
+                println!(
+                    "{}",
+                    serde_json::json!({
+                        "launcher_build": crate::paths::BUILD_VERSION,
+                        "ready": ready,
+                        "checks": checks,
+                        "game_version": game_version,
+                        "str_version": probe.str_version,
+                    })
+                );
+            } else {
+                for check in checks {
+                    println!(
+                        "[{}] {} — {}",
+                        if check.ok { "OK" } else { "CHECK" },
+                        check.label,
+                        check.detail
+                    );
+                }
+            }
+            if ready {
+                Ok(())
+            } else {
+                Err("Some readiness checks failed.".into())
+            }
+        }
+        Command::Input => {
+            let params = build_params(&args, dirs, &cfg)?;
+            println!(
+                "{}",
+                crate::input::apply(&params.game_dir, args.mode.ok_or("Missing --mode")?)?
+            );
+            Ok(())
         }
         Command::Launch => {
             let params = build_params(&args, dirs, &cfg)?;
@@ -175,10 +255,21 @@ where
     T: std::future::Future<Output = ()> + Send + 'static,
 {
     let (tx, rx) = tokio::sync::mpsc::channel(256);
-    let printer = tokio::spawn(print_events(rx));
-    tokio::spawn(async move { setup(tx).await });
-    let _ = printer.await;
-    Ok(())
+    let job = tokio::spawn(async move { setup(tx).await });
+    let mut rx = rx;
+    let mut result = Err("Install ended without a result.".to_string());
+    while let Some(event) = rx.recv().await {
+        print_event(&event);
+        if let Event::Done(done) = event {
+            result = done.map(|summary| {
+                for warning in summary.warnings {
+                    eprintln!("Warning: {warning}");
+                }
+            });
+        }
+    }
+    job.await.map_err(|e| e.to_string())?;
+    result
 }
 
 /// Print pipeline events; the loop ends when the pipeline drops its sender.
@@ -207,6 +298,9 @@ fn print_event(event: &Event) {
              to apply it automatically (steam root: {})",
             steam_root.display()
         ),
+        Event::DeferredShortcut(_) => {
+            println!("  Exit Steam and rerun Install to apply the Steam shortcut.")
+        }
         Event::Done(result) => match result {
             Ok(summary) => match &summary.str_version {
                 Some(v) => println!("\nDone — Skyrim Together Reborn v{v} installed."),
@@ -234,11 +328,12 @@ fn build_params(
     };
     let installs = crate::steam::detect();
     let game_dir = resolve_game_dir(args, profile, &installs)?;
-    let steam_root = installs
-        .iter()
-        .find(|i| i.game_dir == game_dir)
-        .map(|i| i.steam_root.clone())
-        .or_else(|| installs.first().map(|i| i.steam_root.clone()));
+    let steam_root = crate::steam::root_for(&game_dir, &installs).or_else(|| {
+        profile
+            .steam_root
+            .clone()
+            .filter(|_| profile.game_dir.as_ref() == Some(&game_dir))
+    });
     let cc_backup_dir = game_dir
         .parent()
         .and_then(|common| common.parent())
@@ -289,7 +384,7 @@ fn resolve_game_dir(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::io::Write;
+    use crate::str_install::make_zip;
 
     fn args(list: &[&str]) -> Result<Args, String> {
         parse_args(list.iter().map(|s| s.to_string()))
@@ -346,6 +441,29 @@ mod tests {
     }
 
     #[test]
+    fn check_and_input_are_explicit() {
+        assert!(args(&["check", "--json"]).unwrap().json);
+        assert_eq!(
+            args(&["input", "--mode", "keyboard"]).unwrap().mode,
+            Some(crate::input::Action::Keyboard)
+        );
+        assert!(args(&["input"]).is_err());
+        assert!(args(&["input", "--mode", "mousepad"]).is_err());
+        assert!(args(&["install", "--mode", "controller"]).is_err());
+    }
+
+    #[tokio::test]
+    async fn failed_pipeline_is_a_failed_command() {
+        let result = drive_pipeline(|tx| async move {
+            tx.send(Event::Done(Err("wrong archive".into())))
+                .await
+                .unwrap();
+        })
+        .await;
+        assert_eq!(result.unwrap_err(), "wrong archive");
+    }
+
+    #[test]
     fn rejects_bad_usage() {
         assert!(args(&[]).is_err()); // no command
         assert!(args(&["install", "--game-dir"]).is_err()); // missing value
@@ -359,42 +477,36 @@ mod tests {
     /// CI can run: `str-launcher --headless install --game-dir ... --offline-str ...`
     #[tokio::test]
     async fn headless_install_with_fixtures_succeeds() {
-        std::env::set_var("STR_LAUNCHER_TEST_MODE", "1");
         let root = std::env::temp_dir().join(format!("str-headless-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
         std::fs::create_dir_all(&root).unwrap();
 
-        #[cfg(target_os = "windows")]
-        std::env::set_var(
-            "USERPROFILE",
-            root.join("steamapps/compatdata/489830/pfx/drive_c/users/steamuser"),
-        );
-
         // Fake game + fixture archives.
         let game = root.join("steamapps/common/Skyrim Special Edition");
         std::fs::create_dir_all(game.join("Data")).unwrap();
-        std::fs::write(game.join("SkyrimSE.exe"), b"mz-fake").unwrap();
+        crate::str_install::fixture_game(&game);
         std::fs::write(game.join("Data/Skyrim.esm"), b"skyrim").unwrap();
 
-        let make_zip = |path: &std::path::Path, files: &[(&str, &[u8])]| {
-            let file = std::fs::File::create(path).unwrap();
-            let mut zw = zip::ZipWriter::new(file);
-            for (name, content) in files {
-                zw.start_file(*name, zip::write::SimpleFileOptions::default()).unwrap();
-                zw.write_all(content).unwrap();
-            }
-            zw.finish().unwrap();
-        };
         let str_zip = root.join("str.zip");
         make_zip(
             &str_zip,
             &[
                 ("SkyrimTogetherReborn/SkyrimTogether.exe", b"st-exe"),
                 ("SkyrimTogetherReborn/Data/SkyrimTogether.esp", b"esp"),
+                (
+                    "SkyrimTogetherReborn/Data/SkyrimTogetherQuestPatches.esp",
+                    b"patch",
+                ),
             ],
         );
         let al_zip = root.join("al.zip");
-        make_zip(&al_zip, &[("SKSE/Plugins/version-1-6-1170-0.dll", b"al")]);
+        make_zip(
+            &al_zip,
+            &[(
+                "SKSE/Plugins/versionlib-1-7-104-0.bin",
+                &crate::runtime::test_library(),
+            )],
+        );
 
         // A fake Steam root with the default GE-Proton tool, so the pipeline
         // never downloads or touches a real Steam install.
@@ -414,6 +526,11 @@ mod tests {
             logs: root.join("app/logs"),
         };
         std::fs::create_dir_all(&dirs.downloads).unwrap();
+        std::fs::create_dir_all(&dirs.config).unwrap();
+        let mut cfg = crate::config::Config::default();
+        cfg.active_mut().game_dir = Some(game.clone());
+        cfg.active_mut().steam_root = Some(root.join("steam"));
+        cfg.save(&dirs).unwrap();
 
         let parsed = args(&[
             "install",

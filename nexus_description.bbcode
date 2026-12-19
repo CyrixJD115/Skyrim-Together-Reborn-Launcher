@@ -2,61 +2,40 @@
 
 [b]Skyrim Together Reborn Launcher[/b]
 
-Play Skyrim Together Reborn with your friends — on Windows or Linux — in one click. No Vortex, no Mod Organizer 2, no manual file shuffling: STR Launcher finds your Skyrim, downloads and installs the mod for you, checks that everything is ready, and gets you straight into a multiplayer session.
+Find Skyrim, install the matching client and Address Library, and check your setup before connecting. Windows runs the client directly. Linux and Steam Deck use community-supported Proton.
 
-One self-contained program — no installer, no runtime dependencies — and every change it makes can be undone with one click.
-
-[b]Requirements[/b]
+[b]Choose one Skyrim Together Reborn client[/b]
 
 [list]
-[*]Skyrim Special Edition ([b]Steam, v1.6 or newer[/b]), launched once through Steam first — reach the main menu, then quit. The Anniversary Upgrade DLC is not needed and is best disabled.
-[*]A free [url=https://www.nexusmods.com]Nexus Mods[/url] account (for the automatic downloads).
-[*]Windows 8.1 or newer, or Linux (Steam Deck works great).
+[*]Steam 1.7.104 — choose Main Files.
+[*]Steam 1.6.1170 or GOG 1.6.1179 on Windows — choose Optional Files, Skyrim Together Reborn for 1.6.1170.
+[*]Epic, Game Pass, VR and classic Skyrim are unsupported. SKSE and the paid Anniversary Upgrade are unnecessary for the basic setup.
 [/list]
 
 [b]Installation[/b]
 
 [list]
-[*]Download [b]STR Launcher[/b] from the Files tab and run it. It finds your Skyrim install automatically.
-[*]Open Settings → Nexus Mods and paste your Nexus API key (Nexus account settings → Personal API keys → Generate personal key). One-time only; the key is stored on your PC.
-[*]Press [b]Install Skyrim Together Reborn[/b] and wait for the readiness checklist to go green — it checks your game version, Address Library, plugins and (on Linux) Proton, so nothing fails silently.
-[*]Press [b]Launch Together[/b]. In-game, press [b]F2[/b] to open the multiplayer menu, create a party, and invite your friends.
+[*]Disable the Anniversary Upgrade DLC and any duplicate STR deployment. Start Skyrim once, reach the main menu and quit.
+[*]Download [b]STR Launcher[/b] and check the game folder in Settings.
+[*]In Settings → Offline mode, choose the full [url=https://www.nexusmods.com/skyrimspecialedition/mods/69993?tab=files]Skyrim Together Reborn ZIP[/url] for your build and [url=https://www.nexusmods.com/skyrimspecialedition/mods/32444?tab=files]Address Library All in One[/url]. An API key is optional for accounts with direct download access.
+[*]Select [b]Install Skyrim Together[/b]. Existing users should [b]Reinstall[/b] once to repair missing plugins, scripts, meshes and behavior files. Check Launch readiness before playing.
+[*]Select [b]Launch Together[/b]. Finish Helgen before connecting. Press F2 or Right Ctrl to open multiplayer. Read the [url=https://wiki.tiltedphoques.com/tilted-online/general-information/playguide]play guide[/url] first.
 [/list]
 
-Finish the Helgen intro [b]before[/b] connecting to a server — see the official [url=https://wiki.tiltedphoques.com/tilted-online/general-information/playguide]play guide[/url] (one minute, well worth it).
+[b]Mouse and keyboard[/b]
 
-[b]No Nexus API key? Offline mode[/b]
+If Skyrim shows controller prompts, quit the game and choose [b]Client → Keyboard + Mouse[/b]. This disables gamepad input, including Deck controls. Choose Controller to re-enable it or Restore Input to recover your original setting. The first edit backs up SkyrimPrefs.ini. If controls stop working mid-quest, STR 1.8.4 also offers F3 → Restore player controls. Proton can intercept F3.
 
-Download the two archives manually, drop them in under Settings → Offline mode, and press Install:
+[b]Linux and Steam Deck[/b]
 
-[list]
-[*][url=https://www.nexusmods.com/skyrimspecialedition/mods/69993?tab=files]Skyrim Together Reborn[/url]
-[*][url=https://www.nexusmods.com/skyrimspecialedition/mods/32444?tab=files]Address Library[/url]
-[/list]
+GE-Proton10-34 is the default. Wine 11 builds can close STR 1.8 at startup. Replace the Skyrim launcher or add a separate Steam shortcut. Both use the same Skyrim prefix. Close other games before confirming a Steam restart.
 
-[b]Main features[/b]
+[b]Hosting and recovery[/b]
 
 [list]
-[*][b]One-click install[/b] — auto-detects your Skyrim and installs Skyrim Together Reborn + Address Library through the Nexus API.
-[*][b]Readiness checklist[/b] — verifies game version, Address Library, plugins and Proton before every launch, so nothing fails silently.
-[*][b]Launch Together[/b] — starts the modded game straight from the launcher.
-[*][b]Full undo[/b] — removed Creation Club content goes to a backup folder, a manifest records every file the launcher touched, and [b]Undo[/b] restores your Skyrim to exactly how it was.
-[*][b]Offline mode[/b] — no Nexus API key needed; point it at the two archives you downloaded yourself.
-[*][b]Steam Deck friendly[/b] — works on Linux and the Deck out of the box, no custom launch options required.
-[/list]
-
-[b]Linux / Steam Deck[/b]
-
-The launcher pins [b]GE-Proton 10[/b] automatically (GE-Proton 11 crashes Skyrim Together 1.8) and offers two launch modes — replace the Skyrim launcher, or add a separate [b]"Skyrim Together Reborn"[/b] entry to your Steam library with its own artwork. Both are fully reversible with Undo.
-
-GOG/Epic copies: automatic Steam detection and launch integrations are Steam-only, but the installer still works — point it at your SkyrimSE.exe under Settings → Game → Browse.
-
-[b]Good to know[/b]
-
-[list]
-[*][b]Same version, no extra mods.[/b] All players must run the same Skyrim Together version (use Check updates), and extra mods are the #1 cause of crashes with Skyrim Together.
-[*][b]Steam Deck black screen?[/b] Remove any old custom launch options for Skyrim in Steam — this launcher doesn't need them.
-[*][b]"Skyrim Together is not running!"[/b] Press [b]Undo[/b], then [b]Install[/b] again.
+[*]Select your client ZIP on the Server tab to install the matching dedicated server. Stop the server before editing its settings.
+[*]Uninstall removes managed files and restores backed-up originals and bundled Creation Club files. Keep separate backups of saves and custom mod profiles.
+[*]Run [b]str-launcher --headless check --json[/b] to get a diagnostic report. Review local paths before sharing it.
 [/list]
 
 [b]Credits[/b]
@@ -71,6 +50,7 @@ GOG/Epic copies: automatic Steam detection and launch integrations are Steam-onl
 [b]Changelog[/b]
 
 [list]
+[*][b]v0.2.0[/b] — Reinstall once to restore missing multiplayer files. Adds version checks, reversible mouse and keyboard settings, Proton fixes, server updates and build IDs.
 [*][b]v0.1.0[/b] — Initial release: one-click install, readiness checklist, Launch Together, full Undo, offline mode, Linux GE-Proton handling and Steam library integration.
 [/list]
 

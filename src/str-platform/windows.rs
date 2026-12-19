@@ -22,7 +22,10 @@ pub fn steam_roots() -> Vec<PathBuf> {
         (HKEY_CURRENT_USER, r"Software\Valve\Steam"),
     ] {
         if let Ok(key) = winreg::RegKey::predef(hive).open_subkey(sub) {
-            if let Ok(path) = key.get_value::<String, _>("InstallPath") {
+            if let Ok(path) = key
+                .get_value::<String, _>("InstallPath")
+                .or_else(|_| key.get_value::<String, _>("SteamPath"))
+            {
                 let p = PathBuf::from(path);
                 if !roots.contains(&p) && p.join("steam.exe").is_file() {
                     roots.push(p);
@@ -87,6 +90,16 @@ pub fn extra_game_dirs(steam_roots: &[PathBuf]) -> Vec<PathBuf> {
         }
     }
     out
+}
+
+pub fn is_gog(game_dir: &Path) -> bool {
+    game_dir.join("Galaxy64.dll").is_file()
+        || std::fs::read_dir(game_dir).is_ok_and(|dir| {
+            dir.flatten().any(|e| {
+                let name = e.file_name().to_string_lossy().to_ascii_lowercase();
+                name.starts_with("goggame-") && name.ends_with(".info")
+            })
+        })
 }
 
 /// The HKCU key STR reads TitleExe/TitlePath from.
@@ -171,8 +184,11 @@ pub fn is_steam_running() -> bool {
 
 /// Ask Steam to shut down cleanly (it flushes shortcuts.vdf and config.vdf
 /// on exit, so edits require a stopped client).
-pub fn shutdown_steam() {
-    if let Some(root) = steam_roots().first() {
+pub fn shutdown_steam(root: Option<&Path>) {
+    if let Some(root) = root
+        .map(Path::to_path_buf)
+        .or_else(|| steam_roots().into_iter().next())
+    {
         let _ = Command::new(root.join("steam.exe"))
             .arg("-shutdown")
             .creation_flags(CREATE_NO_WINDOW)
@@ -181,8 +197,11 @@ pub fn shutdown_steam() {
 }
 
 /// Start Steam again.
-pub fn launch_steam() {
-    if let Some(root) = steam_roots().first() {
+pub fn launch_steam(root: Option<&Path>) {
+    if let Some(root) = root
+        .map(Path::to_path_buf)
+        .or_else(|| steam_roots().into_iter().next())
+    {
         let _ = Command::new(root.join("steam.exe"))
             .creation_flags(CREATE_NO_WINDOW)
             .spawn();
@@ -213,4 +232,19 @@ pub fn ensure_steam_running() {
             std::thread::sleep(std::time::Duration::from_secs(5));
         }
     }
+}
+
+pub fn registry_matches(dir: &Path) -> bool {
+    let hkcu = winreg::RegKey::predef(winreg::enums::HKEY_CURRENT_USER);
+    hkcu.open_subkey(STR_REGISTRY_KEY).is_ok_and(|key| {
+        [
+            ("TitlePath", dir.to_path_buf()),
+            ("TitleExe", dir.join("SkyrimSE.exe")),
+        ]
+        .iter()
+        .all(|(name, expected)| {
+            key.get_value::<String, _>(name)
+                .is_ok_and(|value| Path::new(&value) == expected)
+        })
+    })
 }

@@ -24,7 +24,9 @@ pub const CC_FILES: &[&str] = &[
 
 pub fn cc_present(game_dir: &Path) -> bool {
     let data = game_dir.join("Data");
-    CC_FILES.iter().any(|f| data.join(f).is_file())
+    CC_FILES
+        .iter()
+        .any(|f| crate::plugins::existing_child(&data, f).is_file())
 }
 
 /// Move bundled CC files into `backup_dir`. Returns the file names moved.
@@ -33,9 +35,24 @@ pub fn backup_cc(game_dir: &Path, backup_dir: &Path) -> Result<Vec<String>, Stri
     let data = game_dir.join("Data");
     let mut moved = Vec::new();
     for f in CC_FILES {
-        let src = data.join(f);
+        let src = crate::plugins::existing_child(&data, f);
         if src.is_file() {
-            let dst = backup_dir.join(f);
+            let dst = backup_dir.join(src.file_name().unwrap());
+            if dst.exists() {
+                // A Steam update can put the same content back. Keep the first
+                // backup. Never replace it with a different version silently.
+                if crate::paths::file_size(&src) != crate::paths::file_size(&dst)
+                    || crate::manifest::sha256_file(&src)? != crate::manifest::sha256_file(&dst)?
+                {
+                    return Err(format!(
+                        "An older backup of {f} exists in {}. Move it aside before cleanup.",
+                        backup_dir.display()
+                    ));
+                }
+                std::fs::remove_file(&src).map_err(|e| format!("Remove duplicate {f}: {e}"))?;
+                moved.push((*f).to_string());
+                continue;
+            }
             std::fs::rename(&src, &dst).map_err(|e| format!("{}: {e}", f))?;
             moved.push((*f).to_string());
         }
@@ -51,10 +68,10 @@ pub fn restore_cc(game_dir: &Path, backup_dir: &Path) -> Result<Vec<String>, Str
     if let Ok(entries) = std::fs::read_dir(backup_dir) {
         for entry in entries.flatten() {
             let name = entry.file_name().to_string_lossy().to_string();
-            if !name.to_ascii_lowercase().starts_with("cc") {
+            if !CC_FILES.iter().any(|p| p.eq_ignore_ascii_case(&name)) {
                 continue;
             }
-            let dst = data.join(&name);
+            let dst = crate::plugins::existing_child(&data, &name);
             if !dst.exists() {
                 std::fs::rename(entry.path(), dst).map_err(|e| format!("{name}: {e}"))?;
                 restored.push(name);

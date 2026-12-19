@@ -141,10 +141,7 @@ mod tests {
         // A Skyrim manifest plus unrelated ones (non-Skyrim + malformed).
         std::fs::write(
             manifests.join("skyrim.item"),
-            format!(
-                r#"{{"InstallLocation": "{}", "DisplayName": "Skyrim Special Edition", "LaunchExecutable": "SkyrimSE.exe"}}"#,
-                game.display()
-            ),
+            serde_json::json!({"InstallLocation": game, "DisplayName": "Skyrim Special Edition", "LaunchExecutable": "SkyrimSE.exe"}).to_string(),
         )
         .unwrap();
         std::fs::write(
@@ -173,13 +170,13 @@ mod tests {
         // legendary: map keyed by app name.
         std::fs::write(
             cfg.join("legendary/installed.json"),
-            format!(r#"{{"appname": {{"install_path": "{}", "version": "1"}}}}"#, game1.display()),
+            serde_json::json!({"appname": {"install_path": game1, "version": "1"}}).to_string(),
         )
         .unwrap();
         // gogdl: {"installed": [...]} list shape.
         std::fs::write(
             cfg.join("gogdl/installed.json"),
-            format!(r#"{{"installed": [{{"install_path": "{}", "appName": "1715"}}], "dlc": []}}"#, game2.display()),
+            serde_json::json!({"installed": [{"install_path": game2, "appName": "1715"}], "dlc": []}).to_string(),
         )
         .unwrap();
 
@@ -200,7 +197,7 @@ mod tests {
         std::fs::create_dir_all(base.join("not-skyrim")).unwrap();
         std::fs::write(
             manifests.join("x.item"),
-            format!(r#"{{"InstallLocation": "{}"}}"#, base.join("not-skyrim").display()),
+            serde_json::json!({"InstallLocation": base.join("not-skyrim")}).to_string(),
         )
         .unwrap();
         assert!(epic_manifests(&manifests).is_empty());

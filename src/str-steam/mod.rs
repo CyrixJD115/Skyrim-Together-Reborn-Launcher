@@ -171,12 +171,7 @@ pub fn scan_mount_bases(bases: &[PathBuf]) -> Vec<PathBuf> {
             if !root.is_dir() {
                 continue;
             }
-            for candidate in [
-                root.clone(),
-                root.join("Steam"),
-                root.join("SteamLibrary"),
-                root.join("SteamLibrary"),
-            ] {
+            for candidate in [root.clone(), root.join("Steam"), root.join("SteamLibrary")] {
                 if candidate.join("steamapps/appmanifest_489830.acf").is_file()
                     && !libs.contains(&candidate)
                 {
@@ -197,6 +192,20 @@ fn root_fallback(lib: &Path, roots: &[PathBuf]) -> PathBuf {
         .or_else(|| roots.first())
         .cloned()
         .unwrap_or_else(|| lib.to_path_buf())
+}
+
+/// Resolve the owner again for saved profiles and manual selections. Never
+/// borrow the root from an unrelated installation on another drive.
+pub fn root_for(game: &Path, installs: &[GameInstall]) -> Option<PathBuf> {
+    if let Some(install) = installs.iter().find(|i| i.game_dir == game) {
+        return Some(install.steam_root.clone());
+    }
+    let real = game.canonicalize().ok()?;
+    installs
+        .iter()
+        .find(|i| i.game_dir.canonicalize().as_ref().ok() == Some(&real))
+        .map(|i| i.steam_root.clone())
+        .or_else(|| steam_roots().into_iter().find(|p| game.starts_with(p)))
 }
 
 /// Convenience: detect all installs using platform roots. Steam libraries are

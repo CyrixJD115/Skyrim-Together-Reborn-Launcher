@@ -46,7 +46,7 @@ pub fn settings_tab(app: &App) -> Element<'_, Message> {
     let mut game = column![].spacing(8);
     game = game.push(section_title("Game"));
     game = game.push(muted(
-        "Folder containing SkyrimSE.exe. Auto-detection is Steam-only; set it manually for GOG, Epic or Heroic.",
+        "Choose the folder containing SkyrimSE.exe. Steam is recommended. GOG 1.6.1179 uses the optional client on Windows.",
     ));
     game = game.push(
         row![
@@ -136,6 +136,30 @@ pub fn settings_tab(app: &App) -> Element<'_, Message> {
     offline = offline.push(muted(
         "Download the archives manually and select them here; Install will use them instead of the network.",
     ));
+    if let Some(game) = app
+        .game_version
+        .as_deref()
+        .and_then(|v| crate::runtime::supported(v).ok())
+    {
+        offline = offline.push(muted(format!(
+            "For Skyrim {}, select {} and Address Library All in One.",
+            game.runtime,
+            game.client.instructions()
+        )));
+    }
+    offline = offline.push(
+        row![
+            link_btn(
+                "STR FILES",
+                "https://www.nexusmods.com/skyrimspecialedition/mods/69993?tab=files"
+            ),
+            link_btn(
+                "ADDRESS LIBRARY FILES",
+                "https://www.nexusmods.com/skyrimspecialedition/mods/32444?tab=files"
+            )
+        ]
+        .spacing(6),
+    );
     offline = offline.push(offline_row(app, 0, "Skyrim Together Reborn zip"));
     offline = offline.push(offline_row(app, 1, "Address Library zip"));
     page = page.push(card(offline));

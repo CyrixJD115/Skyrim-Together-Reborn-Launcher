@@ -11,6 +11,10 @@ use super::{Params, Reporter, ThrottledProgress};
 use crate::config::LaunchMode;
 use crate::steam::SKYRIM_APPID;
 
+fn test_mode() -> bool {
+    cfg!(test) || std::env::var_os("STR_LAUNCHER_TEST_MODE").is_some()
+}
+
 /// Configure everything Linux-specific for a freshly installed game.
 pub(super) async fn configure_linux(
     params: &Params,
@@ -26,23 +30,27 @@ pub(super) async fn configure_linux(
     // in Steam-game mode — the Steam library entry itself).
     let script = write_launch_script(params, rep).await?;
 
+    let plan = crate::steam_entry::plan_for(game_dir, steam_root, Some(script.clone()));
     // Launch integration, exactly one of the two modes.
     match params.launch_mode {
         LaunchMode::LauncherReplacement => {
             // Clean up a possible leftover Steam entry from the other mode.
-            crate::steam_entry::remove(None, rep).await;
+            crate::steam_entry::remove(&plan, rep).await;
             setup_launcher_replacement(game_dir, rep, warnings).await;
-            install_protonfix(game_dir, rep).await;
+            if !test_mode() {
+                install_protonfix(game_dir, rep).await;
+            }
         }
         LaunchMode::SteamGame => {
             restore_launcher(game_dir, rep).await;
-            let plan = crate::steam_entry::plan_for(game_dir, Some(script.clone()));
             crate::steam_entry::ensure(&plan, rep, warnings).await;
         }
     }
 
     // Desktop entries (both modes — always a handy shortcut).
-    write_desktop_entries(&script, rep, warnings).await;
+    if !test_mode() {
+        write_desktop_entries(&script, rep, warnings).await;
+    }
 
     Ok(())
 }
@@ -51,18 +59,30 @@ pub(super) async fn configure_linux(
 /// or the first root with a usable config).
 fn resolve_steam_root(params: &Params) -> Option<PathBuf> {
     params.steam_root.clone().or_else(|| {
-        crate::steam::steam_roots().into_iter().find(|r| {
-            params.game_dir.starts_with(r) || r.join("config/config.vdf").is_file()
-        })
+        crate::steam::steam_roots()
+            .into_iter()
+            .find(|r| params.game_dir.starts_with(r) || r.join("config/config.vdf").is_file())
     })
 }
 
-/// Make sure the selected Proton tool exists (downloading GE-Proton when
-/// missing) and select it for Skyrim in Steam.
-///
-/// `config.vdf` must be edited while Steam is not running, so Steam is
-/// restarted around the change. (Skipped in test mode: never touch a real
-/// Steam session.)
+/// Resolve and install Proton before replacing a working game installation.
+pub(super) async fn ensure_proton(params: &Params, rep: &Reporter) -> Result<(), String> {
+    let root =
+        resolve_steam_root(params).ok_or("Steam not found. Start Steam once and re-detect.")?;
+    let mut prog =
+        ThrottledProgress::new(rep.sender(), format!("Downloading {}", params.proton_tool));
+    let proton = crate::proton::ensure_tool(
+        &[root],
+        &params.proton_tool,
+        &params.dirs.staging,
+        &mut |d, t| prog.send(d, t),
+    )
+    .await
+    .map_err(|e| format!("Proton setup failed: {e}"))?;
+    rep.log(format!("Using {}", proton.display())).await;
+    Ok(())
+}
+
 async fn apply_proton_tool(
     params: &Params,
     rep: &Reporter,
@@ -70,48 +90,16 @@ async fn apply_proton_tool(
     warnings: &mut Vec<String>,
 ) {
     use crate::platform::linux as plat;
-
-    let Some(root) = steam_root else {
-        warnings.push(
-            "No Steam installation root was found; the compatibility tool could not be selected \
-             automatically."
-                .into(),
-        );
-        return;
-    };
-
-    // 1. Make sure the Proton tool exists.
-    let mut prog =
-        ThrottledProgress::new(rep.sender(), format!("Downloading {}", params.proton_tool));
-    let roots = [root.to_path_buf()];
-    let ensure = crate::proton::ensure_tool(
-        &roots,
-        &params.proton_tool,
-        &params.dirs.staging,
-        &mut |d, t| prog.send(d, t),
-    )
-    .await;
-    match ensure {
-        Ok(proton_path) => {
-            rep.log(format!(
-                "Using compatibility tool {} ({})",
-                params.proton_tool,
-                proton_path.display()
-            ))
-            .await;
-        }
-        Err(e) => warnings.push(format!("Proton setup failed: {e}")),
-    }
-
+    let Some(root) = steam_root else { return };
     // 2. Select it for Skyrim in Steam. Steam is never force-restarted: while
     //    the client runs, the change is deferred and the UI shows a
     //    "Restart Steam" confirmation (see Message::RestartSteamForCompatTool).
-    let interactive = std::env::var("STR_LAUNCHER_TEST_MODE").is_err();
-    let needs_change = crate::proton::current_compat_tool(root, SKYRIM_APPID)
-        .as_deref()
+    let interactive = !test_mode();
+    let needs_change = crate::proton::current_compat_tool(root, SKYRIM_APPID).as_deref()
         != Some(params.proton_tool.as_str());
     if needs_change && !interactive {
-        rep.log("Test mode: skipping Steam compatibility-tool selection.".to_string()).await;
+        rep.log("Test mode: skipping Steam compatibility-tool selection.".to_string())
+            .await;
     } else if needs_change && plat::is_steam_running() {
         rep.log(format!(
             "Steam is running — the {} selection needs Steam to restart. \
@@ -127,10 +115,15 @@ async fn apply_proton_tool(
             })
             .await;
     } else if needs_change {
-        rep.log(format!("Selecting {} for Skyrim in Steam...", params.proton_tool)).await;
+        rep.log(format!(
+            "Selecting {} for Skyrim in Steam...",
+            params.proton_tool
+        ))
+        .await;
         match crate::proton::select_compat_tool(root, SKYRIM_APPID, &params.proton_tool) {
             Ok(_) => {
-                rep.log(format!("Selected {} for Skyrim.", params.proton_tool)).await;
+                rep.log(format!("Selected {} for Skyrim.", params.proton_tool))
+                    .await;
             }
             Err(e) => warnings.push(format!(
                 "Could not select {} in Steam ({e}). Pick it manually: \
@@ -139,7 +132,11 @@ async fn apply_proton_tool(
             )),
         }
     } else {
-        rep.log(format!("Steam already uses {} for Skyrim.", params.proton_tool)).await;
+        rep.log(format!(
+            "Steam already uses {} for Skyrim.",
+            params.proton_tool
+        ))
+        .await;
     }
 }
 
@@ -159,17 +156,11 @@ async fn write_prefix_registry(game_dir: &Path, rep: &Reporter, warnings: &mut V
         );
         return;
     }
-    let z_dir = plat::wine_z_path(game_dir);
-    let section = format!(
-        "[Software\\\\TiltedPhoques\\\\TiltedEvolution\\\\Skyrim Special Edition] {}",
-        crate::paths::unix_now()
-    );
-    let values = vec![
-        format!("\"TitleExe\"=\"{z_dir}\\\\SkyrimSE.exe\""),
-        format!("\"TitlePath\"=\"{z_dir}\""),
-    ];
-    match plat::append_user_reg_if_missing(&user_reg, &section, &values) {
-        Ok(true) => rep.log("Proton prefix registry updated (STR will find SkyrimSE.exe).").await,
+    match plat::register_game(&user_reg, game_dir) {
+        Ok(true) => {
+            rep.log("Proton prefix registry updated (STR will find SkyrimSE.exe).")
+                .await
+        }
         Ok(false) => rep.log("Proton prefix registry already configured.").await,
         Err(e) => warnings.push(format!(
             "Could not write the Proton registry keys ({e}). On first launch, \
@@ -188,7 +179,11 @@ async fn write_launch_script(params: &Params, rep: &Reporter) -> Result<PathBuf,
         dirs: params.dirs.clone(),
     };
     let script_path = crate::launch::ensure_launch_script(&ctx)?;
-    rep.log(format!("Launch script written to {}", script_path.display())).await;
+    rep.log(format!(
+        "Launch script written to {}",
+        script_path.display()
+    ))
+    .await;
     Ok(script_path)
 }
 
@@ -196,21 +191,30 @@ async fn write_launch_script(params: &Params, rep: &Reporter) -> Result<PathBuf,
 pub(super) async fn restore_launcher(game_dir: &Path, rep: &Reporter) {
     let launcher = game_dir.join("SkyrimSELauncher.exe");
     let backup = game_dir.join("_SkyrimSELauncher.exe");
-    if launcher.is_symlink() {
+    if std::fs::read_link(&launcher).is_ok_and(|p| {
+        p == Path::new("SkyrimTogether.exe") || p == game_dir.join("SkyrimTogether.exe")
+    }) {
         let _ = std::fs::remove_file(&launcher);
     }
     if backup.is_file() && !launcher.exists() {
         match std::fs::rename(&backup, &launcher) {
             Ok(()) => rep.log("Original SkyrimSELauncher.exe restored.").await,
-            Err(e) => rep.log(format!("restoring SkyrimSELauncher.exe failed: {e}")).await,
+            Err(e) => {
+                rep.log(format!("restoring SkyrimSELauncher.exe failed: {e}"))
+                    .await
+            }
         }
     }
-    let _ = std::fs::remove_file(
-        std::env::var("HOME")
-            .map(PathBuf::from)
-            .unwrap_or_default()
-            .join(".config/protonfixes/localfixes/489830.py"),
-    );
+    if !test_mode() {
+        for target in protonfix_paths() {
+            if std::fs::read_to_string(&target)
+                .as_deref()
+                .is_ok_and(|s| s == PROTONFIX_PY)
+            {
+                let _ = std::fs::remove_file(target);
+            }
+        }
+    }
 }
 
 /// Symlink `SkyrimSELauncher.exe` → `SkyrimTogether.exe` so starting Skyrim
@@ -224,14 +228,27 @@ async fn setup_launcher_replacement(game_dir: &Path, rep: &Reporter, warnings: &
         return;
     }
     if launcher.is_symlink() {
-        // Already set up.
+        if !crate::platform::linux::launcher_replaced(game_dir) {
+            warnings.push(
+                "SkyrimSELauncher.exe points to another program. Use the separate Steam game mode."
+                    .into(),
+            );
+            return;
+        }
         rep.log("Launcher replacement already in place.").await;
         return;
     }
     if launcher.is_file() {
         if backup.exists() {
-            let _ = std::fs::remove_file(&launcher);
-        } else if let Err(e) = std::fs::rename(&launcher, &backup) {
+            // Steam can reinstall a newer launcher after a game update.
+            // Keep both versions and restore the current one on Uninstall.
+            let previous = game_dir.join("_SkyrimSELauncher.previous.exe");
+            if previous.exists() || std::fs::rename(&backup, &previous).is_err() {
+                warnings.push("Another Skyrim launcher backup exists. Use separate Steam game mode or move _SkyrimSELauncher.previous.exe aside.".into());
+                return;
+            }
+        }
+        if let Err(e) = std::fs::rename(&launcher, &backup) {
             warnings.push(format!("renaming SkyrimSELauncher.exe failed: {e}"));
             return;
         }
@@ -243,28 +260,40 @@ async fn setup_launcher_replacement(game_dir: &Path, rep: &Reporter, warnings: &
             Ok(()) => rep.log(
                 "SkyrimSELauncher.exe now launches Skyrim Together (original kept as _SkyrimSELauncher.exe).",
             ).await,
-            Err(e) => warnings.push(format!(
-                "Could not link the launcher ({e}). Start multiplayer with the desktop entry or \
-                 by running SkyrimTogether.exe directly."
-            )),
+            Err(e) => {
+                if !launcher.exists() && backup.exists() {
+                    std::fs::rename(&backup, &launcher).unwrap_or_else(|e| warnings.push(format!("Restore launcher: {e}")));
+                }
+                warnings.push(format!("Cannot link the launcher ({e}). Select the separate Steam game mode."));
+            }
         }
     }
 }
 
-/// Local protonfixes fix for app 489830: keep GE-Proton from launching
-/// skse64_loader.exe instead of our STR launcher when SKSE is installed.
-/// (Ported from the SteamDeckSTR project, MIT licensed.)
-async fn install_protonfix(game_dir: &Path, rep: &Reporter) {
-    let home = match std::env::var("HOME") {
-        Ok(h) => PathBuf::from(h),
-        Err(_) => return,
-    };
-    let mut targets = vec![home.join(".config/protonfixes/localfixes/489830.py")];
-    if let Ok(xdg) = std::env::var("XDG_CONFIG_HOME") {
-        if !xdg.is_empty() {
-            targets.push(PathBuf::from(xdg).join("protonfixes/localfixes/489830.py"));
+fn protonfix_paths() -> Vec<PathBuf> {
+    let mut roots = Vec::new();
+    if let Some(home) = std::env::var_os("HOME").map(PathBuf::from) {
+        roots.push(home.join(".config"));
+        let flatpak = home.join(".var/app/com.valvesoftware.Steam/config");
+        if flatpak.is_dir() {
+            roots.push(flatpak);
         }
     }
+    if let Some(xdg) = std::env::var_os("XDG_CONFIG_HOME").filter(|v| !v.is_empty()) {
+        roots.push(PathBuf::from(xdg));
+    }
+    roots
+        .into_iter()
+        .map(|p| p.join("protonfixes/localfixes/489830.py"))
+        .collect()
+}
+
+/// Keep GE-Proton from redirecting the STR launcher to SKSE.
+async fn install_protonfix(game_dir: &Path, rep: &Reporter) {
+    if !crate::platform::linux::launcher_replaced(game_dir) {
+        return;
+    }
+    let targets = protonfix_paths();
     let content = PROTONFIX_PY;
     let mut wrote = false;
     for target in &targets {
@@ -273,12 +302,12 @@ async fn install_protonfix(game_dir: &Path, rep: &Reporter) {
                 continue;
             }
         }
-        // Only overwrite when the launcher replacement is actually active for
-        // this game, mirroring the reference behaviour.
-        let is_str_launcher = std::fs::symlink_metadata(game_dir.join("SkyrimSELauncher.exe"))
-            .map(|m| m.is_symlink())
-            .unwrap_or(false);
-        if !is_str_launcher {
+        if target.exists() && !std::fs::read_to_string(target).is_ok_and(|s| s == content) {
+            rep.log(format!(
+                "Kept custom Proton fix at {}. Check it for SKSE redirects.",
+                target.display()
+            ))
+            .await;
             continue;
         }
         if std::fs::write(target, content).is_ok() {
@@ -286,7 +315,8 @@ async fn install_protonfix(game_dir: &Path, rep: &Reporter) {
         }
     }
     if wrote {
-        rep.log("Installed the GE-Proton localfix for Skyrim (489830).").await;
+        rep.log("Installed the GE-Proton localfix for Skyrim (489830).")
+            .await;
     }
 }
 
@@ -342,12 +372,19 @@ async fn write_desktop_entries(script: &Path, rep: &Reporter, warnings: &mut Vec
         warnings.push(format!("Desktop entry failed: {e}"));
         return;
     }
-    rep.log(format!("Application entry: {}", entry_path.display())).await;
+    rep.log(format!("Application entry: {}", entry_path.display()))
+        .await;
     for desk in plat::desktop_dirs() {
         let target = desk.join("str-launcher-skyrim-together.desktop");
         match std::fs::copy(&entry_path, &target) {
-            Ok(_) => rep.log(format!("Desktop shortcut: {}", target.display())).await,
-            Err(e) => warnings.push(format!("Desktop shortcut failed ({}): {e}", target.display())),
+            Ok(_) => {
+                rep.log(format!("Desktop shortcut: {}", target.display()))
+                    .await
+            }
+            Err(e) => warnings.push(format!(
+                "Desktop shortcut failed ({}): {e}",
+                target.display()
+            )),
         }
     }
 }

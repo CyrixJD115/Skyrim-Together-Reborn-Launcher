@@ -1,14 +1,12 @@
-//! The Client tab's launch-readiness checklist.
-//!
-//! Every entry is a fast read-only filesystem probe — no side effects — so it
-//! can be recomputed on every detect / install / settings change and shows
-//! exactly why a launch would fail instead of failing silently.
-
+//! Read-only probes shared by the Client tab, launch and headless diagnostics.
 use std::path::Path;
 
-use crate::config::LaunchMode;
+use crate::{
+    config::{InstallManifest, LaunchMode},
+    manifest, plugins, runtime,
+};
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, serde::Serialize)]
 pub struct Check {
     pub ok: bool,
     pub label: &'static str,
@@ -16,15 +14,23 @@ pub struct Check {
 }
 
 impl Check {
-    fn new(ok: bool, label: &'static str, detail: impl Into<String>) -> Check {
-        Check { ok, label, detail: detail.into() }
+    fn new(ok: bool, label: &'static str, detail: impl Into<String>) -> Self {
+        Self {
+            ok,
+            label,
+            detail: detail.into(),
+        }
+    }
+
+    fn result(label: &'static str, result: Result<String, String>) -> Self {
+        match result {
+            Ok(detail) => Self::new(true, label, detail),
+            Err(detail) => Self::new(false, label, detail),
+        }
     }
 }
 
-/// `steam_root`, `proton_tool` and `launch_mode` are only read by the Linux
-/// (Proton) checks; they stay on the struct so callers build one `Input`
-/// everywhere.
-#[cfg_attr(not(all(unix, not(target_os = "macos"))), allow(dead_code))]
+#[cfg_attr(target_os = "windows", allow(dead_code))]
 pub struct Input<'a> {
     pub game_dir: Option<&'a Path>,
     pub game_version: Option<&'a str>,
@@ -34,277 +40,276 @@ pub struct Input<'a> {
     pub launch_mode: LaunchMode,
 }
 
-pub fn run(input: Input<'_>) -> Vec<Check> {
-    let mut checks = Vec::new();
-    let dir = input.game_dir;
+pub fn base_files(dir: &Path) -> Result<String, String> {
+    if dir.join(".egstore").is_dir() || dir.join("MicrosoftGame.config").is_file() {
+        return Err("Epic and Game Pass editions are unsupported. Select the Steam or Windows GOG game folder.".into());
+    }
+    let data = dir.join("Data");
+    let missing: Vec<_> = plugins::BASE_PLUGINS
+        .into_iter()
+        .chain(["_ResourcePack.bsa"])
+        .filter(|name| !plugins::existing_child(&data, name).is_file())
+        .collect();
+    if missing.is_empty() {
+        Ok("All five masters and both ResourcePack files found.".into())
+    } else {
+        Err(format!(
+            "Missing {}. Verify Skyrim’s game files before installing.",
+            missing.join(", ")
+        ))
+    }
+}
 
-    // 1. Game folder --------------------------------------------------------
-    checks.push(match dir {
-        Some(d) => Check::new(true, "Skyrim Special Edition", d.display().to_string()),
-        None => Check::new(
+pub fn first_run(dir: &Path) -> Result<String, String> {
+    #[cfg(all(unix, not(target_os = "macos")))]
+    if !crate::steam::compat_dir_for(dir).is_some_and(|p| p.join("pfx/user.reg").is_file()) {
+        return Err("Missing Skyrim Proton prefix (489830). Launch Skyrim once through Steam, reach the menu and quit.".into());
+    }
+    let prefs = plugins::preferences_path(dir)
+        .filter(|p| crate::paths::file_size(p) > 0)
+        .ok_or(
+            "Missing SkyrimPrefs.ini. Launch the base game once, reach the main menu and quit.",
+        )?;
+    Ok(prefs.display().to_string())
+}
+
+/// Required client components in both 1.8.4 packages. A missing browser
+/// process or web bundle can leave the overlay blank and capture input.
+pub fn client_resources(dir: &Path) -> Result<(), String> {
+    let missing: Vec<_> = [
+        "EarlyLoad.dll",
+        "TPProcess.exe",
+        "libcef.dll",
+        "resources.pak",
+        "UI/index.html",
+        "UI/main.js",
+        "Data/scripts/SkyrimTogetherVerifyLaunchScript.pex",
+    ]
+    .into_iter()
+    .filter(|rel| crate::paths::file_size(&crate::plugins::resolve_file(dir, rel)) == 0)
+    .collect();
+    if !missing.is_empty() {
+        return Err(format!(
+            "Missing client resources ({}). Reinstall the complete STR ZIP.",
+            missing.join(", ")
+        ));
+    }
+    Ok(())
+}
+
+fn client(dir: &Path, runtime: &manifest::GameVersionRow) -> Result<String, String> {
+    let exe = dir.join("SkyrimTogether.exe");
+    if !exe.is_file() {
+        return Err(format!("Install {}.", runtime.client.instructions()));
+    }
+    let target = runtime::client_target(&exe);
+    runtime.validate_client(target)?;
+    let data = dir.join("Data");
+    let missing: Vec<_> = plugins::STR_PLUGINS
+        .iter()
+        .filter(|plugin| !plugins::existing_child(&data, plugin).is_file())
+        .copied()
+        .collect();
+    if !missing.is_empty() {
+        return Err(format!(
+            "Missing {}. Reinstall from the complete Skyrim Together ZIP.",
+            missing.join(", ")
+        ));
+    }
+    client_resources(dir)?;
+    Ok(if target.is_some() {
+        format!(
+            "Client matches Skyrim {}. Both multiplayer plugins are present.",
+            runtime.runtime
+        )
+    } else {
+        "Executable and plugins found. Client build could not be identified.".into()
+    })
+}
+
+/// Block known launch failures. Recommendations (e.g. a vanilla mod list)
+/// and Steam shortcut issues should not block direct launches.
+pub fn validate_launch(dir: &Path) -> Result<(), String> {
+    let game = runtime::detect(dir)?;
+    first_run(dir)?;
+    base_files(dir)?;
+    client(dir, game)?;
+    game.address_library(&dir.join("Data"))?;
+    Ok(())
+}
+
+pub fn run(input: Input<'_>) -> Vec<Check> {
+    let Some(dir) = input.game_dir else {
+        return vec![Check::new(
             false,
             "Skyrim Special Edition",
-            "not detected — install it through Steam or set the folder in Settings",
-        ),
-    });
-    let Some(dir) = dir else {
-        return checks;
+            "Select the folder containing SkyrimSE.exe in Settings.",
+        )];
     };
-
-    // 2. Game build — the minimum runtime comes from the version manifest
-    //    ("1.6.640" for STR 1.8), falling back to the old 1.6+ heuristic.
-    let min_runtime = crate::manifest::embedded()
-        .min_runtime
-        .clone()
-        .unwrap_or_else(|| "1.6.0".into());
-    checks.push(match input.game_version {
-        Some(v) => {
-            let too_old = !crate::manifest::runtime_meets_min(v, &min_runtime);
-            Check::new(
-                !too_old,
+    let mut checks = vec![
+        Check::new(
+            dir.join("SkyrimSE.exe").is_file(),
+            "Skyrim Special Edition",
+            dir.display().to_string(),
+        ),
+        Check::result("Base game", base_files(dir)),
+        Check::result("First launch", first_run(dir)),
+    ];
+    let game = input
+        .game_version
+        .ok_or_else(|| "SkyrimSE.exe version unreadable. Verify the game files.".to_string())
+        .and_then(runtime::supported);
+    match game {
+        Ok(game) => {
+            checks.push(Check::new(
+                true,
                 "Game build",
-                if too_old {
-                    format!(
-                        "{v} is too old — STR needs runtime {min_runtime}+; let Steam update the game"
-                    )
-                } else {
-                    format!("SkyrimSE.exe {v}")
-                },
-            )
+                format!("{} · {}", game.runtime, game.client.instructions()),
+            ));
+            checks.push(Check::result("Skyrim Together Reborn", client(dir, game)));
+            checks.push(Check::result(
+                "Address Library",
+                game.address_library(&dir.join("Data"))
+                    .map(|_| game.library_file()),
+            ));
+            if dir.join("SkyrimTogether.exe").is_file() {
+                let installed = InstallManifest::load(dir);
+                let versions = manifest::fingerprints(
+                    manifest::embedded(),
+                    game,
+                    input.str_version,
+                    installed.str_file_id,
+                    installed.address_library_version.as_deref(),
+                );
+                if !versions.is_empty() {
+                    let issues = manifest::issues(&versions, dir, true);
+                    checks.push(Check::new(
+                        issues.is_empty(),
+                        "File integrity",
+                        if issues.is_empty() {
+                            format!(
+                                "{} known files checked. Large archives checked by size.",
+                                versions.iter().map(|v| v.files.len()).sum::<usize>()
+                            )
+                        } else {
+                            format!(
+                                "{}. Verify the game files or reinstall the affected mod.",
+                                issues
+                                    .iter()
+                                    .map(ToString::to_string)
+                                    .collect::<Vec<_>>()
+                                    .join(", ")
+                            )
+                        },
+                    ));
+                }
+            }
         }
-        None => Check::new(false, "Game build", "SkyrimSE.exe version unreadable"),
-    });
-
-    // 3. Skyrim Together Reborn --------------------------------------------
-    let together_exe = dir.join("SkyrimTogether.exe");
-    checks.push(Check::new(
-        together_exe.is_file(),
-        "Skyrim Together Reborn",
-        match input.str_version {
-            Some(v) if together_exe.is_file() => format!("v{v} installed"),
-            _ => "not installed — press Install".to_string(),
-        },
-    ));
-
-    // 4. Address Library ----------------------------------------------------
-    let al_dll = find_address_library(dir);
-    checks.push(Check::new(
-        al_dll.is_some(),
-        "Address Library",
-        al_dll
-            .clone()
-            .unwrap_or_else(|| {
-                "Data/SKSE/Plugins/version*(lib)*-*.dll/.bin missing — press Install".into()
-            }),
-    ));
-
-    // 5. Plugins.txt --------------------------------------------------------
-    let (plugins_ok, plugins_detail) = check_plugins(dir);
-    checks.push(Check::new(plugins_ok, "Plugins.txt", plugins_detail));
-
-    // 6. File integrity -----------------------------------------------------
-    checks.push(check_file_integrity(dir, input.str_version));
-
-    // Platform-specific checks ----------------------------------------------
+        Err(message) => checks.push(Check::new(false, "Game build", message)),
+    }
+    checks.push(Check::result("Plugins.txt", check_plugins(dir)));
+    let cc = crate::cc_clean::cc_present(dir);
+    checks.push(Check::new(!cc,"Creation Club",if cc {
+        "Bundled content present. Disable the Anniversary Upgrade DLC and enable cleanup before reinstalling."
+    } else {"Bundled Creation Club files absent."}));
+    checks.push(Check::result("Input", crate::input::status(dir)));
     #[cfg(all(unix, not(target_os = "macos")))]
     linux_checks(dir, &mut checks, &input);
-
     #[cfg(target_os = "windows")]
-    windows_checks(&mut checks);
-
+    {
+        let registered = crate::platform::windows::registry_matches(dir);
+        checks.push(Check::new(
+            registered,
+            "Windows registry",
+            if registered {
+                "TitleExe and TitlePath match this Skyrim installation."
+            } else {
+                "Launch Together will set the path to SkyrimSE.exe."
+            },
+        ));
+    }
     checks
 }
 
-/// The newest Address Library file (All in One) in `Data/SKSE/Plugins`.
-///
-/// Two naming schemes exist in the wild, and both are legitimate:
-/// - classic DLL drops: `version-1-6-1170-0.dll`
-/// - the current All-in-one archives: `version-1-5-97-0.bin` and
-///   `versionlib-1-6-1170-0.bin` (`.bin` since SKSE 2.2.x / runtime 1.6.629+,
-///   covering the 1.7.x runtimes too).
-fn find_address_library(game_dir: &Path) -> Option<String> {
-    let mut best: Option<(String, [u64; 4])> = None;
-    let plugins = game_dir.join("Data/SKSE/Plugins");
-    for entry in std::fs::read_dir(&plugins).ok()?.flatten() {
-        let name = entry.file_name().to_string_lossy().to_string();
-        let Some((version, key)) = address_library_version(&name) else {
-            continue;
-        };
-        if best.as_ref().map(|b| key > b.1).unwrap_or(true) {
-            best = Some((format!("Data/SKSE/Plugins/{name} ({version})"), key));
-        }
-    }
-    best.map(|(name, _)| name)
-}
-
-/// Parse an Address Library file name into its `1.6.1170.0`-style version
-/// label and a numeric sort key. Returns `None` for files we don't manage.
-fn address_library_version(name: &str) -> Option<(String, [u64; 4])> {
-    let lower = name.to_lowercase();
-    let stem = lower
-        .strip_prefix("version-")
-        .or_else(|| lower.strip_prefix("versionlib-"))?;
-    let stem = stem.strip_suffix(".dll").or_else(|| stem.strip_suffix(".bin"))?;
-    let parts: Vec<u64> = stem.split('-').filter_map(|p| p.parse().ok()).collect();
-    if parts.is_empty() {
-        return None;
-    }
-    let key: [u64; 4] = [
-        parts.first().copied().unwrap_or(0),
-        parts.get(1).copied().unwrap_or(0),
-        parts.get(2).copied().unwrap_or(0),
-        parts.get(3).copied().unwrap_or(0),
-    ];
-    Some((parts.iter().map(|p| p.to_string()).collect::<Vec<_>>().join("."), key))
-}
-
-/// Verify the installed Skyrim Together key files against the version
-/// manifest's known-good hashes (quick pass: big archives are size-checked
-/// only). Unknown versions pass with a note — they are unverifiable, not bad.
-fn check_file_integrity(game_dir: &Path, str_version: Option<&str>) -> Check {
-    const LABEL: &str = "File integrity";
-    let Some(label) = str_version else {
-        return Check::new(true, LABEL, "Skyrim Together not installed yet");
-    };
-    let manifest = crate::manifest::embedded();
-    let Some(version) = crate::manifest::lookup_version(&manifest.str, label) else {
-        return Check::new(
-            true,
-            LABEL,
-            format!("no known hashes for Skyrim Together {label} — cannot verify"),
-        );
-    };
-    let problems = crate::manifest::verify_files(version, game_dir, true);
-    if problems.is_empty() {
-        Check::new(true, LABEL, format!("Skyrim Together {label} matches the manifest"))
-    } else {
-        let mut detail = problems
-            .iter()
-            .map(|p| p.to_string())
-            .collect::<Vec<_>>()
-            .join("; ");
-        detail.push_str(" — press Install to repair");
-        Check::new(false, LABEL, detail)
-    }
-}
-
-/// Check the primary profile actually read by the game, including activation,
-/// required order, base files and bundled Creation Club content.
-fn check_plugins(game_dir: &Path) -> (bool, String) {
-    let str_plugins = crate::plugins::find_str_plugins(&game_dir.join("Data"));
-    if str_plugins.is_empty() {
-        // Older STR archives inject at runtime and contain no ESP files.
-        return (true, "This Skyrim Together version ships no plugins".into());
-    }
-    let Some(path) = crate::plugins::primary_plugins_txt_path(game_dir) else {
-        return (false, "Cannot locate the active Skyrim profile".into());
-    };
-    let text = match std::fs::read_to_string(&path) {
-        Ok(text) => text,
-        Err(e) => return (false, format!("{}: {e} — press Install", path.display())),
-    };
-    if let Err(detail) = crate::plugins::validate_plugins_text(&text, &str_plugins) {
-        return (false, detail);
-    }
-    for plugin in crate::plugins::BASE_PLUGINS {
-        if !game_dir.join("Data").join(plugin).is_file() {
-            return (false, format!("Data/{plugin} missing — restore the base game files"));
-        }
-    }
-    if crate::cc_clean::cc_present(game_dir) {
-        return (false, "Bundled Creation Club content remains — enable cleanup and press Install".into());
-    }
-    (true, format!("Recommended plugins enabled in {}", path.display()))
+fn check_plugins(dir: &Path) -> Result<String, String> {
+    let path = plugins::primary_plugins_txt_path(dir).ok_or("Cannot locate the active profile.")?;
+    let text = std::fs::read_to_string(&path)
+        .map_err(|e| format!("{} ({e}). Install to create the list.", path.display()))?;
+    plugins::validate_plugins_text(&text, &plugins::STR_PLUGINS.map(String::from))?;
+    Ok(format!("Recommended order enabled in {}", path.display()))
 }
 
 #[cfg(all(unix, not(target_os = "macos")))]
 fn linux_checks(dir: &Path, checks: &mut Vec<Check>, input: &Input<'_>) {
-    // Proton tool — scope to the detected Steam root when we have one.
-    let mut roots = crate::steam::steam_roots();
-    if let Some(root) = input.steam_root {
-        roots.insert(0, root.to_path_buf());
-    }
+    use crate::steam::{self, SKYRIM_APPID};
+    let root = input
+        .steam_root
+        .map(Path::to_path_buf)
+        .or_else(|| steam::steam_roots().into_iter().next());
+    let roots: Vec<_> = root.iter().cloned().collect();
     let tool = crate::proton::find_tool(&roots, input.proton_tool);
-    // STR 1.8 closes instantly on Wine 11 (Proton 11 / Experimental); GE-Proton
-    // 10 is the tested family, so anything else fails this check with the fix.
-    let is_ge10 = input.proton_tool.starts_with("GE-Proton10");
+    let recommended = input.proton_tool.starts_with("GE-Proton10-");
     checks.push(Check::new(
-        tool.is_some() && is_ge10,
+        tool.is_some() && recommended,
         "Proton tool",
-        match &tool {
-            Some(t) if is_ge10 => format!("{} ({})", t.name, t.path.display()),
+        match tool {
+            Some(t) if recommended => format!("{} ({})", t.name, t.path.display()),
             Some(t) => format!(
-                "{} is installed and selected, but STR 1.8 closes instantly on Wine 11 builds \
-                 (Proton 11 / Experimental). Pick GE-Proton10 in Settings — or press Install, \
-                 which selects it automatically.",
+                "{} selected. Use GE-Proton10-34 for STR 1.8. Wine 11 can close immediately.",
                 t.name
             ),
             None => format!(
-                "{name} not found — press Install to download it into Steam",
-                name = input.proton_tool
+                "{} missing from this Steam installation. Install GE-Proton10-34.",
+                input.proton_tool
             ),
         },
     ));
-
-    // Prefix + STR registry keys.
-    let compat = crate::steam::compat_dir_for(dir);
-    let user_reg = compat.as_ref().map(|c| c.join("pfx/user.reg"));
-    let reg_ok = user_reg
-        .as_ref()
-        .map(|p| p.is_file() && std::fs::read_to_string(p).is_ok_and(|t| t.contains("TitlePath")))
-        .unwrap_or(false);
+    let registered = steam::compat_dir_for(dir)
+        .is_some_and(|p| crate::platform::linux::registry_matches(&p.join("pfx/user.reg"), dir));
     checks.push(Check::new(
-        reg_ok,
-        "Proton prefix",
-        if reg_ok {
-            "prefix exists and STR's registry keys are set".to_string()
+        registered,
+        "Proton registry",
+        if registered {
+            "TitleExe and TitlePath point to this game."
         } else {
-            "missing — run Skyrim once through Steam, then press Install again".to_string()
+            "Install to register this game in the 489830 prefix."
         },
     ));
-
-    // Launch integration, per mode.
-    use crate::config::LaunchMode;
     match input.launch_mode {
         LaunchMode::LauncherReplacement => {
-            let launcher = dir.join("SkyrimSELauncher.exe");
-            let is_link = std::fs::symlink_metadata(&launcher)
-                .map(|m| m.is_symlink())
-                .unwrap_or(false);
-            checks.push(Check::new(
-                is_link,
-                "Launch mode — replace exe",
-                if is_link {
-                    "SkyrimSELauncher.exe → SkyrimTogether.exe (launching Skyrim in Steam starts multiplayer)"
-                        .to_string()
+            let active = root
+                .as_deref()
+                .and_then(|r| crate::proton::current_compat_tool(r, SKYRIM_APPID));
+            checks.push(Check::new(active.as_deref()==Some(input.proton_tool),"Steam compatibility",
+                if active.as_deref()==Some(input.proton_tool) {
+                    format!("Steam uses {} for Skyrim.",input.proton_tool)
                 } else {
-                    "launcher not replaced — press Install to activate"
-                        .to_string()
+                    format!("Steam uses {}. Set {} in Properties → Compatibility or apply the pending restart.",active.as_deref().unwrap_or("its default"),input.proton_tool)
+                }));
+            let linked = crate::platform::linux::launcher_replaced(dir);
+            checks.push(Check::new(
+                linked,
+                "Steam launch",
+                if linked {
+                    "SkyrimSELauncher.exe points to SkyrimTogether.exe."
+                } else {
+                    "Reinstall to link SkyrimSELauncher.exe to SkyrimTogether.exe."
                 },
             ));
         }
-        LaunchMode::SteamGame => match crate::steam_entry::find_entry() {
-            Some((_, exe, app_id)) => checks.push(Check::new(
-                true,
-                "Launch mode — Steam game",
-                format!("Steam entry app id {} ({})", app_id & 0x7fff_ffff, exe),
-            )),
-            None => checks.push(Check::new(
-                false,
-                "Launch mode — Steam game",
-                "no \"Skyrim Together Reborn\" entry in Steam yet — press Install to create it",
-            )),
-        },
+        LaunchMode::SteamGame => {
+            let found = crate::steam_entry::find_entry(root.as_deref()).is_some();
+            checks.push(Check::new(
+                found,
+                "Steam shortcut",
+                if found {
+                    "Skyrim Together Reborn is in Steam."
+                } else {
+                    "Install to add the multiplayer shortcut."
+                },
+            ));
+        }
     }
-}
-
-#[cfg(target_os = "windows")]
-fn windows_checks(checks: &mut Vec<Check>) {
-    checks.push(Check::new(
-        true,
-        "Launch mode",
-        "SkyrimTogether.exe is started directly; Steam link not needed on Windows".to_string(),
-    ));
 }
 
 #[cfg(test)]
@@ -312,60 +317,17 @@ mod tests {
     use super::*;
 
     #[test]
-    fn parses_all_address_library_naming_schemes() {
-        // Classic DLL drops.
-        let (v, k) = address_library_version("version-1-6-1170-0.dll").unwrap();
-        assert_eq!(v, "1.6.1170.0");
-        assert_eq!(k, [1, 6, 1170, 0]);
-        // Current All-in-one .bin layout (SE 1.5.x legacy + versionlib).
-        let (_, k) = address_library_version("version-1-5-97-0.bin").unwrap();
-        assert_eq!(k, [1, 5, 97, 0]);
-        let (v, k) = address_library_version("versionlib-1-7-104-0.bin").unwrap();
-        assert_eq!(v, "1.7.104.0");
-        assert_eq!(k, [1, 7, 104, 0]);
-        // Case-insensitive extension.
-        assert!(address_library_version("versionlib-1-6-640-0.BIN").is_some());
-        // Not our files.
-        assert!(address_library_version("SkyrimTogether.dll").is_none());
-        assert!(address_library_version("versionlib-1-6-640-0.bak").is_none());
-        assert!(address_library_version("readme.txt").is_none());
-    }
-
-    #[test]
-    fn file_integrity_flags_missing_and_verifies_unknown_versions() {
-        let tmp = std::env::temp_dir().join(format!("str-integrity-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&tmp);
-        std::fs::create_dir_all(&tmp).unwrap();
-
-        // Unknown version: passes with a note.
-        let check = check_file_integrity(&tmp, Some("9.9.9"));
-        assert!(check.ok);
-
-        // Known version (1.8.4) with no files installed: must fail.
-        let check = check_file_integrity(&tmp, Some("1.8.4"));
-        assert!(!check.ok);
-        assert!(check.detail.contains("missing") || check.detail.contains("wrong size"),
-            "detail: {}", check.detail);
-
-        let _ = std::fs::remove_dir_all(&tmp);
-    }
-
-    #[test]
-    fn newest_version_wins_regardless_of_extension() {
-        let tmp = std::env::temp_dir().join(format!("str-al-check-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&tmp);
-        let plugins = tmp.join("Data/SKSE/Plugins");
-        std::fs::create_dir_all(&plugins).unwrap();
-        // Regression: a .bin-only install (current All-in-one archives, e.g.
-        // for runtime 1.7.x) must be detected — the old code only saw .dll.
-        std::fs::write(plugins.join("versionlib-1-7-104-0.bin"), b"x").unwrap();
-        let found = find_address_library(&tmp).unwrap();
-        assert!(found.contains("1.7.104"), "got: {found}");
-        // A newer classic DLL beats it.
-        std::fs::write(plugins.join("version-1-6-1170-0.dll"), b"x").unwrap();
-        std::fs::write(plugins.join("versionlib-1-6-1180-0.bin"), b"x").unwrap();
-        let found = find_address_library(&tmp).unwrap();
-        assert!(found.contains("1.7.104"), "got: {found}");
-        let _ = std::fs::remove_dir_all(&tmp);
+    fn missing_plugins_cannot_pass_as_a_pluginless_release() {
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path().join("steamapps/common/Skyrim Special Edition");
+        std::fs::create_dir_all(dir.join("Data")).unwrap();
+        std::fs::write(dir.join("SkyrimTogether.exe"), b"exe").unwrap();
+        let game = runtime::supported("1.7.104").unwrap();
+        assert!(client(&dir, game)
+            .unwrap_err()
+            .contains("SkyrimTogether.esp"));
+        assert!(check_plugins(&dir).is_err());
+        assert!(base_files(&dir).is_err());
+        assert!(first_run(&dir).is_err());
     }
 }

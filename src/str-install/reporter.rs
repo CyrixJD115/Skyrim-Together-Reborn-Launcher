@@ -19,7 +19,11 @@ pub enum Event {
     /// Steam is running, so the compatibility-tool change was deferred — the
     /// UI must confirm with a "Restart Steam" button (Linux).
     #[cfg(all(unix, not(target_os = "macos")))]
-    NeedsSteamRestart { steam_root: std::path::PathBuf, tool: String },
+    NeedsSteamRestart {
+        steam_root: std::path::PathBuf,
+        tool: String,
+    },
+    DeferredShortcut(crate::steam_entry::ShortcutChange),
     Done(Result<InstallSummary, String>),
 }
 
@@ -44,7 +48,6 @@ impl Reporter {
         let _ = self.tx.send(Event::Log(msg.into())).await;
     }
 
-    #[cfg(all(unix, not(target_os = "macos")))]
     pub fn sender(&self) -> mpsc::Sender<Event> {
         self.tx.clone()
     }

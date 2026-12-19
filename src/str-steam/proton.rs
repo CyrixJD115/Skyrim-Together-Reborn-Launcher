@@ -90,7 +90,11 @@ pub async fn ensure_tool(
     if let Some(tool) = find_tool(steam_roots, name) {
         return Ok(tool.path.join("proton"));
     }
-    if !name.starts_with("GE-Proton") {
+    if !name.starts_with("GE-Proton")
+        || !name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_'))
+    {
         return Err(format!(
             "compatibility tool '{name}' is not installed and can only be auto-installed \
              for GE-Proton builds. Pick an installed tool or install '{name}' into \
@@ -130,33 +134,10 @@ pub fn select_compat_tool(steam_root: &Path, appid: &str, tool: &str) -> Result<
     }
     let new_text = vdf::set_compat_tool(&text, appid, tool)?;
     let backup = config_path.with_extension("vdf.str-launcher-backup");
-    std::fs::copy(&config_path, &backup)
-        .map_err(|e| format!("backup config.vdf: {e}"))?;
-    std::fs::write(&config_path, new_text)
+    std::fs::copy(&config_path, &backup).map_err(|e| format!("backup config.vdf: {e}"))?;
+    crate::paths::atomic_write(&config_path, new_text.as_bytes())
         .map_err(|e| format!("write {}: {e}", config_path.display()))?;
     Ok(true)
-}
-
-/// Shut Steam down cleanly, select the tool, and restart Steam if it was
-/// running. Backs the "Restart Steam" confirmation flow: the install pipeline
-/// defers the change while Steam runs, and the UI applies it here on demand.
-pub fn apply_with_steam_restart(steam_root: &Path, appid: &str, tool: &str) -> Result<bool, String> {
-    use crate::platform::native as plat;
-    let was_running = plat::is_steam_running();
-    if was_running {
-        plat::shutdown_steam();
-        for _ in 0..30 {
-            if !plat::is_steam_running() {
-                break;
-            }
-            std::thread::sleep(std::time::Duration::from_secs(1));
-        }
-    }
-    let changed = select_compat_tool(steam_root, appid, tool)?;
-    if was_running {
-        plat::launch_steam();
-    }
-    Ok(changed)
 }
 
 /// Is the named compatibility tool from a Wine-11 family that crashes STR 1.8

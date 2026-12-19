@@ -4282,7 +4282,7 @@ checksum = "a2eb9349b6444b326872e140eb1cf5e7c522154d69e7a0ffb0fb81c06b37543f"
 
 [[package]]
 name = "str-launcher"
-version = "0.1.2"
+version = "0.2.0"
 dependencies = [
  "crc32fast",
  "directories",
@@ -4296,6 +4296,7 @@ dependencies = [
  "serde_json",
  "sha2",
  "tar",
+ "tempfile",
  "thiserror 2.0.21",
  "tokio",
  "tokio-stream",

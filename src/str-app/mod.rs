@@ -55,11 +55,10 @@ pub enum Message {
     LaunchVanilla,
     VanillaResult(Result<(), String>),
     CheckUpdates,
-    UpdatesChecked(Result<Option<String>, String>),
+    UpdatesChecked(Result<String, String>),
     SelfUpdateChecked(Result<Option<String>, String>),
     DismissUpdateBanner,
     RestartSteamForCompatTool,
-    SteamCompatApplied(Result<bool, String>),
     DismissSteamRestart,
     ToggleFirewallNotes,
     CopyText(String),
@@ -79,6 +78,8 @@ pub enum Message {
     OpenLink(&'static str),
     DismissBanner,
     ToggleChecks,
+    RefreshChecks,
+    InputMode(crate::input::Action),
     ProfilePicked(usize),
     ProfileNew,
     ProfileDelete,
@@ -114,8 +115,6 @@ pub enum ServerField {
 pub enum Tab {
     #[default]
     Client,
-    // Hidden from TABS (view.rs) until the dedicated-server flow is tested.
-    #[allow(dead_code)]
     Server,
     Info,
     Settings,
@@ -141,6 +140,7 @@ pub(crate) enum Phase {
     Installing,
     Undoing,
     GettingServer,
+    ApplyingSteam,
 }
 
 pub(crate) enum Banner {
@@ -181,6 +181,7 @@ pub struct App {
     /// Deferred compatibility-tool change (Linux): Steam was running during
     /// install, so the change waits for an explicit "Restart Steam" click.
     #[cfg_attr(not(all(unix, not(target_os = "macos"))), allow(dead_code))]
+    pub(crate) pending_shortcut: Option<crate::steam_entry::ShortcutChange>,
     pub(crate) pending_steam: Option<(PathBuf, String)>,
     /// This machine's LAN IPv4 addresses (computed once at startup), shown by
     /// the Server tab so hosts know what to give their friends.
@@ -191,6 +192,8 @@ pub struct App {
     /// Launch-readiness checklist expanded? Collapsed by default — the
     /// header row shows the summary either way.
     pub(crate) show_checks: bool,
+    pub(crate) input_backup: bool,
+    pub(crate) managed: bool,
 }
 
 impl App {
@@ -224,10 +227,13 @@ impl App {
             checking: false,
             launcher_update: None,
             pending_steam: None,
+            pending_shortcut: None,
             lan_ips: Vec::new(),
             show_firewall: false,
             checks: Vec::new(),
             show_checks: false,
+            input_backup: false,
+            managed: false,
         };
         (
             app,
@@ -269,7 +275,7 @@ impl App {
     pub(crate) fn game_dir_or_err(&self) -> Result<PathBuf, String> {
         self.game_dir.clone().ok_or_else(|| {
             "No Skyrim Special Edition install found.\nInstall it through Steam, or set the game \
-             folder under Advanced settings."
+             folder under Settings."
                 .to_string()
         })
     }
@@ -303,6 +309,10 @@ impl App {
         if let Some(dir) = &self.game_dir {
             let probe = str_install::probe(dir);
             self.str_version = probe.str_version;
+            self.al_version = probe.al_version;
+            self.input_backup = crate::input::has_backup(dir);
+            self.managed = probe.managed;
+            self.steam_root = crate::steam::root_for(dir, &self.installs);
             self.cc_present = probe.cc_present;
             // Read the actual build from SkyrimSE.exe's version resource
             // (e.g. 1.7.104.0) so it shows immediately after detection.
@@ -310,6 +320,12 @@ impl App {
                 .map(|v| v.to_string());
         } else {
             self.game_version = None;
+            self.al_version = None;
+            self.str_version = None;
+            self.steam_root = None;
+            self.cc_present = false;
+            self.input_backup = false;
+            self.managed = false;
         }
         self.refresh_checks();
         if let Some(dirs) = &self.dirs {
@@ -378,26 +394,36 @@ impl App {
     }
 
     pub(crate) fn installed(&self) -> bool {
-        self.str_version.is_some()
+        self.managed
+    }
+
+    pub(crate) fn ready(&self) -> bool {
+        self.installed() && self.checks.iter().all(|c| c.ok)
     }
 
     /// Human-readable state shown at the top of the Client tab.
     pub(crate) fn status_line(&self) -> String {
         match self.phase {
             Phase::Idle => {
-                if let Some(v) = &self.str_version {
-                    format!("Ready to play — Skyrim Together Reborn v{v} is installed.")
+                if self.ready() {
+                    format!(
+                        "Skyrim Together Reborn {} is ready to play.",
+                        self.str_version.as_deref().unwrap_or("")
+                    )
+                } else if self.installed() {
+                    "Skyrim Together is installed. Review launch readiness below.".into()
                 } else if self.game_dir.is_some() {
                     "Skyrim found. Press Install to set up Skyrim Together Reborn."
                         .to_string()
                 } else {
-                    "Looking for Skyrim Special Edition…".to_string()
+                    "Choose the Skyrim Special Edition folder in Settings.".to_string()
                 }
             }
             Phase::Detecting => "Detecting Steam libraries…".to_string(),
             Phase::Installing => self.step_label.clone(),
             Phase::Undoing => "Removing Skyrim Together Reborn…".to_string(),
             Phase::GettingServer => "Downloading the dedicated server…".to_string(),
+            Phase::ApplyingSteam => "Applying Steam changes…".to_string(),
         }
     }
 }
@@ -412,10 +438,14 @@ async fn load() -> LoadResult {
         .await
         .unwrap_or_default();
     let roots = crate::steam::steam_roots();
-    let proton_names = crate::proton::list_tools(&roots)
+    let mut proton_names: Vec<_> = crate::proton::list_tools(&roots)
         .into_iter()
         .map(|t| t.name)
         .collect();
+    let default_tool = crate::proton::default_tool_name();
+    if !proton_names.contains(&default_tool) {
+        proton_names.insert(0, default_tool);
+    }
     // Interface enumeration shells out; keep it off the UI thread.
     let lan_ips = tokio::task::spawn_blocking(crate::server::lan_ips)
         .await

@@ -25,11 +25,9 @@ const CONTENT_WIDTH: f32 = 820.0;
 /// How visible the corner dragon is (1.0 = solid white).
 const WATERMARK_OPACITY: f32 = 0.15;
 
-// Server tab hidden for now — the dedicated-server flow isn't tested yet.
-// The code stays (`tab_server`, `str-server`); re-add (Tab::Server, "SERVER")
-// here when it's ready.
-const TABS: [(Tab, &str); 3] = [
+const TABS: [(Tab, &str); 4] = [
     (Tab::Client, "CLIENT"),
+    (Tab::Server, "SERVER"),
     (Tab::Info, "INFO"),
     (Tab::Settings, "SETTINGS"),
 ];
@@ -179,13 +177,15 @@ fn header(app: &App) -> Element<'_, Message> {
 
 fn status_chip(app: &App) -> Element<'static, Message> {
     let (color, label) = match app.phase {
-        Phase::Idle if app.installed() => (ui::SUCCESS_BRIGHT, "READY"),
+        Phase::Idle if app.ready() => (ui::SUCCESS_BRIGHT, "READY"),
+        Phase::Idle if app.installed() => (ui::GOLD, "CHECK SETUP"),
         Phase::Idle if app.game_dir.is_some() => (ui::GOLD, "SETUP NEEDED"),
         Phase::Idle => (ui::DANGER_BRIGHT, "GAME NOT FOUND"),
         Phase::Detecting => (ui::GOLD_BRIGHT, "DETECTING"),
         Phase::Installing => (ui::GOLD_BRIGHT, "INSTALLING"),
         Phase::Undoing => (ui::DANGER_BRIGHT, "REMOVING"),
         Phase::GettingServer => (ui::GOLD_BRIGHT, "DOWNLOADING"),
+        Phase::ApplyingSteam => (ui::GOLD_BRIGHT, "STEAM SETUP"),
     };
 
     row![
@@ -323,16 +323,25 @@ fn update_banner(app: &App) -> Option<Element<'_, Message>> {
     )
 }
 
-/// "Steam is running — restart to apply the compatibility tool?" card with
-/// the explicit confirmation button (replaces force-restarting Steam).
-#[cfg_attr(not(all(unix, not(target_os = "macos"))), allow(unused_variables))]
+/// Group compatibility and shortcut changes into one restart.
 fn steam_restart_banner(app: &App) -> Option<Element<'_, Message>> {
-    #[cfg(all(unix, not(target_os = "macos")))]
-    if let Some((_, tool)) = &app.pending_steam {
+    if !app.busy() && (app.pending_steam.is_some() || app.pending_shortcut.is_some()) {
+        let mut edits = Vec::new();
+        if let Some((_, tool)) = &app.pending_steam {
+            edits.push(format!("select {tool}"));
+        }
+        if let Some(change) = &app.pending_shortcut {
+            edits.push(if change.add {
+                "update the STR shortcut".into()
+            } else {
+                "remove the STR shortcut".into()
+            });
+        }
         let line = row![
             text("◆").size(11).color(ui::GOLD_BRIGHT),
             text(format!(
-                "Steam is running. Restart it now to select {tool} for Skyrim?"
+                "Restart Steam to {}. Close any running games first.",
+                edits.join(" and ")
             ))
             .size(13)
             .width(Length::Fill)

@@ -9,11 +9,10 @@
 //!    a manifest for clean updates and undo.
 //! 4. Back up and remove the bundled Creation Club content (known to break
 //!    STR multiplayer).
-//! 5. Enable `SkyrimTogether.esp` in every existing `Plugins.txt` location
-//!    (when the STR archive ships one).
+//! 5. Enable the official client and quest patch plugins in the game profile.
 //! 6. Platform configuration:
 //!    - Windows: STR's registry keys (skips the "select SkyrimSE.exe" dialog).
-//!      No shortcuts are created — the STR Launcher tool stays the one way in.
+//!      Register the optional Steam library shortcut.
 //!    - Linux: GE-Proton install + selection in Steam, launcher replacement,
 //!      protonfixes, Proton-prefix registry keys and a standalone launch
 //!      script + desktop entry (see [`linux_setup`]).
@@ -81,44 +80,80 @@ pub async fn run(params: Params, tx: mpsc::Sender<Event>) {
 }
 
 async fn run_inner(params: &Params, rep: &Reporter) -> Result<InstallSummary, String> {
-    let (game_dir, data_dir, game_version, old_manifest, mut warnings) =
-        validate_game(params, rep).await?;
-    let ((str_archive, str_meta), (al_archive, al_meta)) = fetch_archives(params, rep).await?;
-    let (str_root, al_root, extracted_version) =
-        extract_archives(params, rep, str_archive.as_ref(), al_archive.as_ref()).await?;
-
-    replace_previous_install(rep, &game_dir, &old_manifest, &mut warnings).await;
-    let installed_files = install_files(rep, &game_dir, &data_dir, &str_root, &al_root).await?;
-
-    let al_version = al_meta.as_ref().map(mod_version_label);
-    let str_version_label = str_meta.as_ref().map(mod_version_label).or(extracted_version);
-
-    let cc_removed = clean_creation_club(params, rep, &game_dir, &mut warnings).await;
-    enable_plugins(params, rep, &data_dir).await?;
-    verify_against_manifest(
-        params,
+    let game_dir = &params.game_dir;
+    let mut warnings = Vec::new();
+    let runtime = validate_game(params, rep).await?;
+    let ((str_archive, str_meta), (al_archive, al_meta)) =
+        fetch_archives(params, rep, runtime.client).await?;
+    let staging = tempfile::tempdir_in(&params.dirs.staging)
+        .map_err(|e| format!("Create staging folder: {e}"))?;
+    let (str_root, al_root, extracted_version) = extract_archives(
+        staging.path(),
         rep,
-        str_version_label.as_deref(),
-        str_meta.as_ref().map(|m| m.file_id),
-        al_version.as_deref(),
-        al_meta.as_ref().map(|m| m.file_id),
-        &mut warnings,
+        str_archive.as_ref(),
+        al_archive.as_ref(),
     )
-    .await;
-    let registry_keys = configure_platform(params, rep, &mut warnings).await?;
+    .await?;
 
-    // ---------- Persist manifest + config summary ----------
-    let manifest = InstallManifest {
+    rep.step("Checking client and Address Library compatibility", 4)
+        .await;
+    files::prepare_data(&str_root)?;
+    let library_path = runtime.address_library(&al_root)?;
+    let target = crate::runtime::client_target(&str_root.join("SkyrimTogether.exe"));
+    runtime.validate_client(target)?;
+    if target.is_none() && str_meta.is_none() {
+        warnings.push(format!(
+            "Could not identify the offline client target. Confirm you chose {}.",
+            runtime.client.instructions()
+        ));
+    }
+    if game_dir.join("Data/SkyrimTogetherReborn").is_dir() {
+        warnings.push(
+            "Another Skyrim Together deployment exists in Data. Disable it in your mod manager."
+                .into(),
+        );
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
+    linux_setup::ensure_proton(params, rep).await?;
+
+    let al_version = al_meta.as_ref().map(mod_version_label).or_else(|| {
+        let hash = crate::manifest::sha256_file(&library_path).ok()?;
+        let rel = format!("Data/SKSE/Plugins/{}", runtime.library_file());
+        crate::manifest::embedded()
+            .address_library
+            .versions
+            .iter()
+            .find_map(|(label, v)| {
+                v.files
+                    .get(&rel)
+                    .filter(|f| f.sha256 == hash)
+                    .map(|_| label.clone())
+            })
+    });
+    let str_version_label = str_meta
+        .as_ref()
+        .map(mod_version_label)
+        .or(extracted_version);
+    crate::checks::client_resources(&str_root)?;
+    let old = InstallManifest::load(game_dir);
+    let mut manifest = InstallManifest {
         str_version: str_version_label.clone(),
         str_file_id: str_meta.as_ref().map(|m| m.file_id),
         address_library_version: al_version.clone(),
         address_library_file_id: al_meta.as_ref().map(|m| m.file_id),
-        files: installed_files,
-        registry_keys,
         installed_at: crate::paths::unix_now(),
+        ..Default::default()
     };
-    manifest.save(&game_dir).map_err(|e| format!("saving manifest: {e}"))?;
-
+    rep.step("Installing Skyrim Together Reborn", 5).await;
+    files::deploy(game_dir, &str_root, &al_root, &old, &mut manifest)?;
+    rep.log(format!("Installed {} files.", manifest.files.len()))
+        .await;
+    let cc_removed = clean_creation_club(params, rep, game_dir, &mut warnings).await;
+    enable_plugins(params, rep, &game_dir.join("Data")).await?;
+    verify_against_manifest(params, rep, runtime, &manifest, &mut warnings).await;
+    manifest.registry_keys = configure_platform(params, rep, &mut warnings).await?;
+    manifest.save(game_dir)?;
+    let game_version = Some(format!("{}.0", runtime.runtime));
     Ok(InstallSummary {
         str_version: str_version_label,
         address_library_version: al_version,
@@ -141,63 +176,31 @@ pub fn apply_summary_to_profile(cfg: &mut Config, summary: &InstallSummary, mani
 // Step 0: validate
 // ---------------------------------------------------------------------------
 
-/// Validate the game folder and collect early warnings. Returns
-/// `(game_dir, data_dir, game_version, existing manifest, warnings)`.
+/// Fail before changing the launcher or the profile. Steam needs to run
+/// unmodified once to initialize the INIs and Proton prefix.
 async fn validate_game(
     params: &Params,
     rep: &Reporter,
-) -> Result<(PathBuf, PathBuf, Option<String>, InstallManifest, Vec<String>), String> {
+) -> Result<&'static crate::manifest::GameVersionRow, String> {
     rep.step("Validating Skyrim Special Edition", 0).await;
-    let game_dir = params.game_dir.clone();
-    let data_dir = game_dir.join("Data");
-    let mut warnings = Vec::new();
-
-    if !game_dir.join("SkyrimSE.exe").is_file() {
+    let dir = &params.game_dir;
+    if !dir.join("SkyrimSE.exe").is_file() {
         return Err(format!(
-            "SkyrimSE.exe was not found in {}.\nThe game folder looks wrong — pick the folder \
-             that contains SkyrimSE.exe (usually .../steamapps/common/Skyrim Special Edition).",
-            game_dir.display()
+            "SkyrimSE.exe was not found in {}. Select the game folder in Settings.",
+            dir.display()
         ));
     }
-    if !data_dir.join("Skyrim.esm").is_file() {
-        return Err(format!(
-            "Data/Skyrim.esm was not found in {} — the install looks broken.\n\
-             Use Steam → Properties → Installed Files → Verify integrity of game files.",
-            game_dir.display()
-        ));
-    }
-    let game_version =
-        pe_version::file_version(&game_dir.join("SkyrimSE.exe")).map(|v| v.to_string());
-    if let Some(v) = &game_version {
-        rep.log(format!("Skyrim Special Edition build: {v}")).await;
-        let parts: Vec<u64> = v.split('.').filter_map(|p| p.parse().ok()).collect();
-        if let Some(minor) = parts.get(1) {
-            if *minor < 6 {
-                warnings.push(format!(
-                    "Skyrim build {v} is too old. Skyrim Together Reborn requires 1.6 or newer — \
-                     let Steam update the game first."
-                ));
-            }
-        }
-    } else {
-        rep.log("Could not read the game version (continuing anyway).").await;
-    }
-
-    let manifest = InstallManifest::load(&game_dir);
-    if let Some(v) = &manifest.str_version {
-        rep.log(format!("Existing Skyrim Together Reborn install: v{v}")).await;
-    }
-
-    // Has the game been run at least once? (generates INIs + prefix)
-    if !check_launched_once(params) {
-        warnings.push(
-            "The game has never been launched through Steam. Start it once and reach the main \
-             menu before playing multiplayer."
-                .into(),
-        );
-    }
-
-    Ok((game_dir, data_dir, game_version, manifest, warnings))
+    let runtime = crate::runtime::detect(dir)?;
+    rep.log(format!(
+        "Skyrim {} · {}",
+        runtime.runtime,
+        runtime.client.instructions()
+    ))
+    .await;
+    crate::checks::base_files(dir)?;
+    crate::checks::first_run(dir)?;
+    std::fs::create_dir_all(&params.dirs.staging).map_err(|e| e.to_string())?;
+    Ok(runtime)
 }
 
 // ---------------------------------------------------------------------------
@@ -210,6 +213,7 @@ type Fetch = (Option<PathBuf>, Option<ModFile>);
 /// How and what to fetch for one mod during steps 1-2.
 struct FetchSpec<'a> {
     mod_id: u64,
+    target: crate::runtime::Client,
     offline: Option<&'a PathBuf>,
     downloads_dir: &'a Path,
     step_index: usize,
@@ -223,12 +227,17 @@ struct FetchSpec<'a> {
 
 /// Download both mods (or pick up the offline archives), returning
 /// `(str, address library)` results.
-async fn fetch_archives(params: &Params, rep: &Reporter) -> Result<(Fetch, Fetch), String> {
+async fn fetch_archives(
+    params: &Params,
+    rep: &Reporter,
+    target: crate::runtime::Client,
+) -> Result<(Fetch, Fetch), String> {
     let client = NexusClient::new(&params.nexus_key);
     let al = fetch_archive(
         &client,
         rep,
         FetchSpec {
+            target,
             mod_id: NEXUS_ADDRESS_LIBRARY,
             offline: params.offline_al.as_ref(),
             downloads_dir: &params.dirs.downloads,
@@ -244,6 +253,7 @@ async fn fetch_archives(params: &Params, rep: &Reporter) -> Result<(Fetch, Fetch
         &client,
         rep,
         FetchSpec {
+            target,
             mod_id: NEXUS_STR,
             offline: params.offline_str.as_ref(),
             downloads_dir: &params.dirs.downloads,
@@ -258,8 +268,12 @@ async fn fetch_archives(params: &Params, rep: &Reporter) -> Result<(Fetch, Fetch
     Ok((str, al))
 }
 
-/// Download one mod's latest main file — or take the user's offline archive.
-async fn fetch_archive(client: &NexusClient, rep: &Reporter, spec: FetchSpec<'_>) -> Result<Fetch, String> {
+/// Download the matching file or use the offline archive.
+async fn fetch_archive(
+    client: &NexusClient,
+    rep: &Reporter,
+    spec: FetchSpec<'_>,
+) -> Result<Fetch, String> {
     if let Some(path) = spec.offline {
         rep.log(format!(
             "Offline mode: using {} archive {}",
@@ -272,9 +286,13 @@ async fn fetch_archive(client: &NexusClient, rep: &Reporter, spec: FetchSpec<'_>
     rep.step(spec.step_label, spec.step_index).await;
     let mut prog = rep.progress_fn(spec.progress_label.to_string());
     let (path, meta) = client
-        .download_main_file("skyrimspecialedition", spec.mod_id, spec.downloads_dir, &mut |d, t| {
-            prog.send(d, t)
-        })
+        .download_file(
+            "skyrimspecialedition",
+            spec.mod_id,
+            spec.target,
+            spec.downloads_dir,
+            &mut |d, t| prog.send(d, t),
+        )
         .await
         .map_err(|e| format!("{} download failed:\n{e}", spec.display_name))?;
     rep.log(format!(
@@ -282,15 +300,19 @@ async fn fetch_archive(client: &NexusClient, rep: &Reporter, spec: FetchSpec<'_>
         spec.display_name,
         meta.name,
         meta.mod_version,
-        meta.size as f64 / 1048576.0
+        crate::paths::file_size(&path) as f64 / 1048576.0
     ))
     .await;
     Ok((Some(path), Some(meta)))
 }
 
-/// `mod_version` when present, else the generic `version` field.
+/// Use the selected file version before the parent mod version.
 fn mod_version_label(m: &ModFile) -> String {
-    if m.mod_version.is_empty() { m.version.clone() } else { m.mod_version.clone() }
+    if m.version.is_empty() {
+        m.mod_version.clone()
+    } else {
+        m.version.clone()
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -300,15 +322,12 @@ fn mod_version_label(m: &ModFile) -> String {
 /// Extract both archives into staging. Returns the STR archive root, the
 /// Address Library root and the SkyrimTogether.exe version read from the PE.
 async fn extract_archives(
-    params: &Params,
+    staging: &Path,
     rep: &Reporter,
     str_archive: Option<&PathBuf>,
     al_archive: Option<&PathBuf>,
 ) -> Result<(PathBuf, PathBuf, Option<String>), String> {
     rep.step("Extracting archives", 3).await;
-    let staging = params.dirs.staging.clone();
-    let _ = std::fs::remove_dir_all(&staging);
-    std::fs::create_dir_all(&staging).map_err(|e| e.to_string())?;
     let str_stage = staging.join("str");
     let al_stage = staging.join("address-library");
     std::fs::create_dir_all(&str_stage).map_err(|e| e.to_string())?;
@@ -324,8 +343,7 @@ async fn extract_archives(
             str_path.display()
         )
     })?;
-    let str_version =
-        pe_version::file_version(&str_root.join("SkyrimTogether.exe")).map(|v| v.to_string());
+    let str_version = pe_version::str_version(&str_root.join("SkyrimTogether.exe"));
 
     let al_path = al_archive.ok_or("no Address Library archive available")?;
     let mut prog = rep.progress_fn("Extracting Address Library".to_string());
@@ -339,60 +357,6 @@ async fn extract_archives(
     })?;
 
     Ok((str_root, al_root, str_version))
-}
-
-// ---------------------------------------------------------------------------
-// Step 4: remove previous install
-// ---------------------------------------------------------------------------
-
-async fn replace_previous_install(
-    rep: &Reporter,
-    game_dir: &Path,
-    manifest: &InstallManifest,
-    warnings: &mut Vec<String>,
-) {
-    rep.step("Removing previous Skyrim Together files", 4).await;
-    files::remove_manifest_files(game_dir, manifest, rep).await;
-    files::remove_legacy_str_files(game_dir, rep).await;
-    if game_dir.join("Data/SkyrimTogetherReborn").is_dir() {
-        warnings.push(
-            "A Vortex-style deployment was found at Data/SkyrimTogetherReborn. This launcher \
-             installs STR independently; remove the Vortex mod to avoid two copies fighting."
-                .into(),
-        );
-    }
-}
-
-// ---------------------------------------------------------------------------
-// Step 5: install files
-// ---------------------------------------------------------------------------
-
-/// Merge the extracted archives into the game folder and return the
-/// game-root-relative paths of every installed file.
-async fn install_files(
-    rep: &Reporter,
-    game_dir: &Path,
-    data_dir: &Path,
-    str_root: &Path,
-    al_root: &Path,
-) -> Result<Vec<String>, String> {
-    rep.step("Installing Skyrim Together Reborn", 5).await;
-    let mut installed_files: Vec<String> = Vec::new();
-    files::merge_tree(str_root, game_dir, game_dir, &mut installed_files).map_err(|e| {
-        format!(
-            "failed to copy files into the game folder: {e}\n\
-             Is the game folder writable? Close the game and Steam, then retry."
-        )
-    })?;
-    // Address Library archives ship `SKSE/` at their root (Vortex deploys the
-    // archive root into Data), while some repacks wrap it in a `Data/` folder.
-    let al_merge_base = if al_root.join("SKSE").is_dir() { data_dir } else { game_dir };
-    files::merge_tree(al_root, al_merge_base, game_dir, &mut installed_files)
-        .map_err(|e| format!("failed to copy Address Library files: {e}"))?;
-    installed_files.sort();
-    installed_files.dedup();
-    rep.log(format!("Installed {} files into the game folder.", installed_files.len())).await;
-    Ok(installed_files)
 }
 
 // ---------------------------------------------------------------------------
@@ -451,68 +415,34 @@ async fn clean_creation_club(
 async fn verify_against_manifest(
     params: &Params,
     rep: &Reporter,
-    str_version: Option<&str>,
-    str_file_id: Option<u64>,
-    al_version: Option<&str>,
-    al_file_id: Option<u64>,
+    runtime: &crate::manifest::GameVersionRow,
+    installed: &InstallManifest,
     warnings: &mut Vec<String>,
 ) {
-    let (manifest, source) = crate::manifest::latest().await;
-    rep.log(format!(
-        "Verifying installed files against the version manifest ({}).",
-        source
-    ))
-    .await;
-
-    let mut problems = Vec::new();
-    if let Some(label) = str_version {
-        if let Some(version) = crate::manifest::lookup_version(&manifest.str, label) {
-            // A version that exists in the manifest but was installed from a
-            // different Nexus file is suspicious (stale archive/wrong pick).
-            match (str_file_id, version.nexus_file_id) {
-                (Some(actual), Some(expected)) if actual != expected => {
-                    problems.push(format!(
-                        "Skyrim Together {label} was installed from Nexus file {actual}, but the                          manifest expects file {expected} for mod {}",
-                        manifest.str.nexus_mod_id
-                    ));
-                }
-                _ => {}
-            }
-            for check in crate::manifest::verify_files(version, &params.game_dir, false) {
-                problems.push(format!("Skyrim Together {label}: {check}"));
-            }
-        } else {
-            rep.log(format!("No known file hashes for Skyrim Together {label} — skipping."))
-                .await;
-        }
-    }
-    if let Some(label) = al_version {
-        if let Some(version) = crate::manifest::lookup_version(&manifest.address_library, label) {
-            match (al_file_id, version.nexus_file_id) {
-                (Some(actual), Some(expected)) if actual != expected => {
-                    problems.push(format!(
-                        "Address Library {label} was installed from Nexus file {actual}, but the                          manifest expects file {expected} for mod {}",
-                        manifest.address_library.nexus_mod_id
-                    ));
-                }
-                _ => {}
-            }
-            for check in crate::manifest::verify_files(version, &params.game_dir, false) {
-                problems.push(format!("Address Library {label}: {check}"));
-            }
-        }
-    }
-    if problems.is_empty() {
-        rep.log("Installed files match the manifest.").await;
+    let (manifest, source) = if params.offline_al.is_some() && params.offline_str.is_some() {
+        (crate::manifest::embedded().clone(), "embedded")
     } else {
-        for p in &problems {
-            rep.log(format!("⚠ {p}")).await;
-        }
-        warnings.push(format!(
-            "{} installed file(s) do not match the version manifest — the launcher's              readiness checklist will flag them. If Steam or another tool modified the \
-             game, press Install again.",
-            problems.len()
-        ));
+        crate::manifest::latest().await
+    };
+    let versions = crate::manifest::fingerprints(
+        &manifest,
+        runtime,
+        installed.str_version.as_deref(),
+        installed.str_file_id,
+        installed.address_library_version.as_deref(),
+    );
+    if versions.is_empty() {
+        rep.log("No matching archive fingerprints. Only the runtime and file layout were checked.")
+            .await;
+        return;
+    }
+    rep.log(format!("Checking known file hashes ({source} manifest)…"))
+        .await;
+    let problems = crate::manifest::issues(&versions, &params.game_dir, false);
+    if problems.is_empty() {
+        rep.log("All checked files match their fingerprints.").await;
+    } else {
+        warnings.extend(problems.iter().map(|p| format!("File integrity: {p}")));
     }
 }
 
@@ -566,6 +496,9 @@ async fn configure_platform(params: &Params, rep: &Reporter, warnings: &mut Vec<
     rep.step("Configuring launch integration", 8).await;
     #[cfg(target_os = "windows")]
     {
+        if cfg!(test) || std::env::var_os("STR_LAUNCHER_TEST_MODE").is_some() {
+            return Ok(Vec::new());
+        }
         let game_dir = &params.game_dir;
         platform::native::write_str_registry(game_dir)
             .map_err(|e| format!("writing STR registry keys failed: {e}"))?;
@@ -574,7 +507,7 @@ async fn configure_platform(params: &Params, rep: &Reporter, warnings: &mut Vec<
 
         // The Steam library entry works the same way as on Linux, minus the
         // Proton launch script (Steam runs SkyrimTogether.exe directly).
-        let plan = crate::steam_entry::plan_for(game_dir, None);
+        let plan = crate::steam_entry::plan_for(game_dir, params.steam_root.clone(), None);
         crate::steam_entry::ensure(&plan, rep, warnings).await;
         Ok(vec![platform::native::STR_REGISTRY_KEY.to_string()])
     }
@@ -591,36 +524,6 @@ async fn configure_platform(params: &Params, rep: &Reporter, warnings: &mut Vec<
 }
 
 // ---------------------------------------------------------------------------
-// Shared platform helpers
-// ---------------------------------------------------------------------------
-
-fn check_launched_once(params: &Params) -> bool {
-    #[cfg(target_os = "windows")]
-    {
-        let _ = params;
-        if let Ok(user) = std::env::var("USERPROFILE") {
-            let p = PathBuf::from(user).join("Documents/My Games/Skyrim Special Edition");
-            return p.is_dir();
-        }
-        false
-    }
-    #[cfg(all(unix, not(target_os = "macos")))]
-    {
-        if let Some(compat) = crate::steam::compat_dir_for(&params.game_dir) {
-            let user = compat.join("pfx/drive_c/users/steamuser");
-            return user.join("Documents/My Games/Skyrim Special Edition").is_dir()
-                || user.join("AppData/Local/Skyrim Special Edition").is_dir();
-        }
-        false
-    }
-    #[cfg(target_os = "macos")]
-    {
-        let _ = params;
-        false
-    }
-}
-
-// ---------------------------------------------------------------------------
 // Undo / uninstall
 // ---------------------------------------------------------------------------
 
@@ -632,38 +535,85 @@ pub async fn undo(params: Params, tx: mpsc::Sender<Event>) {
 
 /// Quick status probe used by the UI.
 pub struct StatusProbe {
+    pub managed: bool,
     pub str_version: Option<String>,
+    pub al_version: Option<String>,
     pub cc_present: bool,
 }
 
 pub fn probe(game_dir: &Path) -> StatusProbe {
     let manifest = InstallManifest::load(game_dir);
     StatusProbe {
-        str_version: manifest.str_version,
+        managed: !manifest.files.is_empty(),
+        str_version: manifest
+            .str_version
+            .or_else(|| pe_version::str_version(&game_dir.join("SkyrimTogether.exe"))),
+        al_version: manifest.address_library_version,
         cc_present: cc_clean::cc_present(game_dir),
     }
 }
 
 #[cfg(test)]
+pub(crate) fn fixture_game(game: &Path) {
+    let data = game.join("Data");
+    std::fs::create_dir_all(&data).unwrap();
+    for name in plugins::BASE_PLUGINS
+        .into_iter()
+        .chain(["_ResourcePack.bsa"])
+    {
+        std::fs::write(data.join(name), b"game").unwrap();
+    }
+    std::fs::write(
+        game.join("SkyrimSE.exe"),
+        crate::pe_version::tests::synthetic_game(),
+    )
+    .unwrap();
+    let pfx = crate::steam::compat_dir_for(game).unwrap().join("pfx");
+    let documents = pfx.join("drive_c/users/steamuser/Documents/My Games/Skyrim Special Edition");
+    std::fs::create_dir_all(&documents).unwrap();
+    std::fs::write(
+        documents.join("SkyrimPrefs.ini"),
+        b"[MAIN]\r\nbGamepadEnable=1\r\n",
+    )
+    .unwrap();
+    std::fs::write(pfx.join("user.reg"), b"WINE REGISTRY Version 2\n").unwrap();
+}
+
+#[cfg(test)]
+pub(crate) fn make_zip(path: &Path, files: &[(&str, &[u8])]) {
+    use std::io::Write;
+    let file = std::fs::File::create(path).unwrap();
+    let mut zw = zip::ZipWriter::new(file);
+    let mut entries = files.to_vec();
+    if files
+        .iter()
+        .any(|(name, _)| name.ends_with("SkyrimTogether.exe"))
+    {
+        for resource in [
+            "SkyrimTogetherReborn/TPProcess.exe",
+            "SkyrimTogetherReborn/EarlyLoad.dll",
+            "SkyrimTogetherReborn/libcef.dll",
+            "SkyrimTogetherReborn/resources.pak",
+            "SkyrimTogetherReborn/UI/index.html",
+            "SkyrimTogetherReborn/UI/main.js",
+            "scripts/SkyrimTogetherVerifyLaunchScript.pex",
+        ] {
+            if !entries.iter().any(|(name, _)| *name == resource) {
+                entries.push((resource, b"fixture"));
+            }
+        }
+    }
+    for (name, content) in entries {
+        zw.start_file(name, zip::write::SimpleFileOptions::default())
+            .unwrap();
+        zw.write_all(content).unwrap();
+    }
+    zw.finish().unwrap();
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
-    use std::io::Write;
-
-    /// Minimal fake SkyrimSE.exe (PE parse fails gracefully) — enough bytes for
-    /// the file checks.
-    fn fake_exe() -> Vec<u8> {
-        b"MZ\x90\x00placeholder-not-a-real-pe".to_vec()
-    }
-
-    fn make_zip(path: &std::path::Path, files: &[(&str, &[u8])]) {
-        let file = std::fs::File::create(path).unwrap();
-        let mut zw = zip::ZipWriter::new(file);
-        for (name, content) in files {
-            zw.start_file(*name, zip::write::SimpleFileOptions::default()).unwrap();
-            zw.write_all(content).unwrap();
-        }
-        zw.finish().unwrap();
-    }
 
     fn test_params(root: &std::path::Path) -> Params {
         Params {
@@ -696,25 +646,14 @@ mod tests {
     /// Plugins.txt handling.
     #[tokio::test]
     async fn offline_install_pipeline() {
-        // Never touch the real Steam session from tests.
-        std::env::set_var("STR_LAUNCHER_TEST_MODE", "1");
         let root = std::env::temp_dir().join(format!("str-e2e-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
         std::fs::create_dir_all(&root).unwrap();
 
-        // Windows resolves Plugins.txt locations through %USERPROFILE%; point
-        // it at the fake prefix user dir so the test never touches the real
-        // profile (Linux reaches the same dir via compat_dir_for).
-        #[cfg(target_os = "windows")]
-        std::env::set_var(
-            "USERPROFILE",
-            root.join("steamapps/compatdata/489830/pfx/drive_c/users/steamuser"),
-        );
-
         // Fake game install.
         let game = root.join("steamapps/common/Skyrim Special Edition");
         std::fs::create_dir_all(game.join("Data")).unwrap();
-        std::fs::write(game.join("SkyrimSE.exe"), fake_exe()).unwrap();
+        fixture_game(&game);
         std::fs::write(game.join("SkyrimSELauncher.exe"), b"launcher").unwrap();
         std::fs::write(game.join("Data/Skyrim.esm"), b"skyrim").unwrap();
         std::fs::write(game.join("Data/ccBGSSSE001-Fish.esm"), b"fish").unwrap();
@@ -732,15 +671,28 @@ mod tests {
             &str_zip,
             &[
                 ("SkyrimTogetherReborn/SkyrimTogether.exe", b"st-exe"),
-                ("SkyrimTogetherReborn/Data/SkyrimTogether.esp", b"esp"),
-                ("SkyrimTogetherReborn/Data/SKSE/Plugins/SkyrimTogether.dll", b"dll"),
+                ("SkyrimTogether.esp", b"esp"),
+                ("SkyrimTogetherQuestPatches.esp", b"patch"),
+                ("scripts/SkyrimTogetherVerifyLaunchScript.pex", b"script"),
+                ("meshes/Interface/logo/logo.nif", b"logo"),
+                (
+                    "SkyrimTogetherRebornBehaviors/Bear/Vanilla__int.txt",
+                    b"behavior",
+                ),
+                (
+                    "SkyrimTogetherReborn/Data/SKSE/Plugins/SkyrimTogether.dll",
+                    b"dll",
+                ),
                 ("SkyrimTogetherReborn/resources/shaders.bin", b"shaders"),
             ],
         );
         let al_zip = root.join("al.zip");
         make_zip(
             &al_zip,
-            &[("SKSE/Plugins/version-1-6-1170-0.dll", b"all-in-one")],
+            &[(
+                "SKSE/Plugins/versionlib-1-7-104-0.bin",
+                &crate::runtime::test_library(),
+            )],
         );
 
         let mut params = test_params(&root);
@@ -755,20 +707,47 @@ mod tests {
         params.offline_str = Some(str_zip.clone());
         params.offline_al = Some(al_zip.clone());
 
-        let summary = run_and_wait(params.clone()).await.expect("pipeline should succeed");
+        let summary = run_and_wait(params.clone())
+            .await
+            .expect("pipeline should succeed");
+        crate::checks::validate_launch(&game).unwrap();
         assert_eq!(summary.cc_removed, vec!["ccBGSSSE001-Fish.esm".to_string()]);
-        // The fake prefix exists, so the game counts as "launched once".
-        assert!(!summary.warnings.iter().any(|w| w.contains("never been launched")));
 
         // Files landed in the game folder.
         assert_eq!(std::fs::read(game.join("SkyrimTogether.exe")).unwrap(), b"st-exe");
         assert_eq!(std::fs::read(game.join("Data/SkyrimTogether.esp")).unwrap(), b"esp");
         assert_eq!(std::fs::read(game.join("Data/SKSE/Plugins/SkyrimTogether.dll")).unwrap(), b"dll");
         assert_eq!(
-            std::fs::read(game.join("Data/SKSE/Plugins/version-1-6-1170-0.dll")).unwrap(),
-            b"all-in-one"
+            std::fs::read(game.join("Data/SKSE/Plugins/versionlib-1-7-104-0.bin")).unwrap(),
+            crate::runtime::test_library()
         );
-        assert_eq!(std::fs::read(game.join("resources/shaders.bin")).unwrap(), b"shaders");
+        assert_eq!(
+            std::fs::read(game.join("resources/shaders.bin")).unwrap(),
+            b"shaders"
+        );
+
+        for path in [
+            "scripts/SkyrimTogetherVerifyLaunchScript.pex",
+            "meshes/Interface/logo/logo.nif",
+            "SkyrimTogetherRebornBehaviors/Bear/Vanilla__int.txt",
+        ] {
+            assert!(game.join("Data").join(path).is_file());
+        }
+        assert!(crate::input::status(&game)
+            .unwrap()
+            .starts_with("Controller enabled"));
+        let bad = root.join("bad.zip");
+        make_zip(&bad, &[("SKSE/Plugins/versionlib-1-6-1170-0.bin", b"old")]);
+        let mut wrong = params.clone();
+        wrong.offline_al = Some(bad);
+        assert!(run_and_wait(wrong)
+            .await
+            .unwrap_err()
+            .contains("versionlib-1-7-104-0.bin"));
+        assert_eq!(
+            std::fs::read(game.join("SkyrimTogether.exe")).unwrap(),
+            b"st-exe"
+        );
 
         // CC file was moved to the backup folder, not deleted.
         assert!(!game.join("Data/ccBGSSSE001-Fish.esm").exists());
@@ -786,7 +765,10 @@ mod tests {
         // Manifest records the install.
         let manifest = InstallManifest::load(&game);
         assert!(manifest.files.iter().any(|f| f == "SkyrimTogether.exe"));
-        assert!(manifest.files.iter().any(|f| f == "Data/SKSE/Plugins/version-1-6-1170-0.dll"));
+        assert!(manifest
+            .files
+            .iter()
+            .any(|f| f == "Data/SKSE/Plugins/versionlib-1-7-104-0.bin"));
 
         // Launcher replacement symlink exists and points at SkyrimTogether.exe.
         #[cfg(unix)]
@@ -801,7 +783,11 @@ mod tests {
         let str_zip2 = root.join("str2.zip");
         make_zip(
             &str_zip2,
-            &[("SkyrimTogetherReborn/SkyrimTogether.exe", b"st-exe-v2")],
+            &[
+                ("SkyrimTogetherReborn/SkyrimTogether.exe", b"st-exe-v2"),
+                ("SkyrimTogether.esp", b"esp"),
+                ("SkyrimTogetherQuestPatches.esp", b"patch"),
+            ],
         );
         let mut params2 = params;
         params2.offline_str = Some(str_zip2);
@@ -812,26 +798,19 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root);
     }
 
-    /// Install into a fresh Proton prefix: no Plugins.txt exists anywhere, so
+    /// Install into an initialized profile with no Plugins.txt anywhere, so
     /// the pipeline must create a canonical one (base set + `_ResourcePack.esl`
     /// + the shipped esps, in STR's expected order) instead of relying on the
     /// game's first run.
     #[tokio::test]
     async fn install_creates_plugins_txt_when_missing() {
-        std::env::set_var("STR_LAUNCHER_TEST_MODE", "1");
         let root = std::env::temp_dir().join(format!("str-e2e-new-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
         std::fs::create_dir_all(&root).unwrap();
 
-        #[cfg(target_os = "windows")]
-        std::env::set_var(
-            "USERPROFILE",
-            root.join("steamapps/compatdata/489830/pfx/drive_c/users/steamuser"),
-        );
-
         let game = root.join("steamapps/common/Skyrim Special Edition");
         std::fs::create_dir_all(game.join("Data")).unwrap();
-        std::fs::write(game.join("SkyrimSE.exe"), fake_exe()).unwrap();
+        fixture_game(&game);
         std::fs::write(game.join("Data/Skyrim.esm"), b"skyrim").unwrap();
 
         let str_zip = root.join("str.zip");
@@ -844,7 +823,13 @@ mod tests {
             ],
         );
         let al_zip = root.join("al.zip");
-        make_zip(&al_zip, &[("SKSE/Plugins/version-1-6-1170-0.dll", b"all-in-one")]);
+        make_zip(
+            &al_zip,
+            &[(
+                "SKSE/Plugins/versionlib-1-7-104-0.bin",
+                &crate::runtime::test_library(),
+            )],
+        );
 
         let mut params = test_params(&root);
         let fake_proton = root.join("steam/compatibilitytools.d").join(crate::steam::DEFAULT_PROTON_TOOL);

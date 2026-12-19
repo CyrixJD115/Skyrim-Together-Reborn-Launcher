@@ -5,6 +5,8 @@ use std::path::PathBuf;
 
 pub const APP_NAME: &str = "STR Launcher";
 pub const APP_VERSION: &str = env!("CARGO_PKG_VERSION");
+// Updates and Nexus use the plain package version. Support reports use the full build.
+pub const BUILD_VERSION: &str = env!("STR_BUILD_VERSION");
 
 #[derive(Clone, Debug)]
 #[cfg_attr(target_os = "windows", allow(dead_code))]
@@ -71,9 +73,19 @@ pub fn unix_now() -> u64 {
 /// Write a file via a temp sibling + rename, so readers never see a half-
 /// written file (config.json, Plugins.txt, shortcuts.vdf, …).
 pub fn atomic_write(path: &std::path::Path, bytes: &[u8]) -> Result<(), String> {
-    let tmp = path.with_extension("tmp");
-    std::fs::write(&tmp, bytes).map_err(|e| format!("write {}: {e}", tmp.display()))?;
-    std::fs::rename(&tmp, path).map_err(|e| format!("rename {}: {e}", path.display()))?;
+    use std::io::Write;
+    let parent = path.parent().ok_or("missing parent directory")?;
+    let mut tmp = tempfile::NamedTempFile::new_in(parent)
+        .map_err(|e| format!("create temporary file for {}: {e}", path.display()))?;
+    if let Ok(metadata) = path.metadata() {
+        tmp.as_file()
+            .set_permissions(metadata.permissions())
+            .map_err(|e| e.to_string())?;
+    }
+    tmp.write_all(bytes)
+        .map_err(|e| format!("write {}: {e}", path.display()))?;
+    tmp.persist(path)
+        .map_err(|e| format!("replace {}: {e}", path.display()))?;
     Ok(())
 }
 

@@ -25,11 +25,11 @@ pub fn server_tab(app: &App) -> Element<'_, Message> {
         .align_y(iced::Alignment::Center),
     );
     head = head.push(muted(
-        "Host your own world instead of relying on a friend. Players join with the in-game F2 menu → Connect.",
+        "Use the same STR client ZIP to host a matching server. Select Use Offline ZIP, then Install Server.",
     ));
     head = head.push(
         row![
-            secondary_btn("GET LATEST SERVER", Message::ServerGet)
+            secondary_btn("INSTALL SERVER", Message::ServerGet)
                 .on_press_maybe(can.then_some(Message::ServerGet)),
             secondary_btn("USE OFFLINE ZIP…", Message::BrowseOffline(2))
                 .on_press_maybe(can.then_some(Message::BrowseOffline(2))),
@@ -62,17 +62,19 @@ pub fn server_tab(app: &App) -> Element<'_, Message> {
 fn connect_info_card(app: &App) -> Element<'_, Message> {
     let port = {
         let parsed = app.server_inputs[0].trim().parse::<u16>().ok();
-        parsed.or_else(|| {
-            app.server_ini
-                .as_ref()
-                .and_then(|(_, settings)| settings.port.as_ref())
-                .and_then(|p| p.trim().parse::<u16>().ok())
-        })
-        .unwrap_or(7777)
+        parsed
+            .or_else(|| {
+                app.server_ini
+                    .as_ref()
+                    .and_then(|(_, settings)| settings.port.as_ref())
+                    .and_then(|p| p.trim().parse::<u16>().ok())
+            })
+            .unwrap_or(10578)
     };
 
     let mut col = column![].spacing(8);
     col = col.push(section_title("Connect info"));
+    col = col.push(muted(format!("On this computer, use 127.0.0.1:{port}. Friends on the same network can use a LAN address below.")));
     if app.lan_ips.is_empty() {
         col = col.push(muted(
             "No LAN addresses could be detected — players join via your public IP with port forwarding.",
@@ -115,7 +117,7 @@ fn firewall_card(app: &App) -> Element<'_, Message> {
                 .and_then(|(_, settings)| settings.port.as_ref())
                 .and_then(|p| p.trim().parse::<u16>().ok())
         })
-        .unwrap_or(7777);
+        .unwrap_or(10578);
 
     let mut col = column![].spacing(8);
     col = col.push(
@@ -173,13 +175,16 @@ fn installed_chip(installed: bool) -> Element<'static, Message> {
 fn server_settings_card(app: &App) -> Element<'_, Message> {
     let mut col = column![].spacing(10);
     col = col.push(section_title("Server settings"));
+    col = col.push(muted(
+        "Stop the server before editing or updating it. Changes apply on the next start.",
+    ));
 
     match &app.server_ini {
         Some((path, _)) => {
             col = col.push(muted(format!("Editing {}", path.display())));
             col = col.push(server_field(
                 "Port",
-                "7777",
+                "10578",
                 &app.server_inputs[0],
                 ServerField::Port,
                 false,

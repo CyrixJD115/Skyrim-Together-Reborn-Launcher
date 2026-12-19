@@ -52,17 +52,31 @@ fn plugin_name(line: &str) -> &str {
     line.trim().trim_start_matches('\u{feff}').trim_start_matches('*').trim()
 }
 
-/// Wine uses case-insensitive filenames, but the host filesystem may not.
-/// Reuse the existing spelling rather than creating a second Plugins.txt.
-pub fn plugins_path(dir: &std::path::Path) -> std::path::PathBuf {
-    if let Ok(entries) = std::fs::read_dir(dir) {
-        for entry in entries.flatten() {
-            if entry.file_name().to_string_lossy().eq_ignore_ascii_case("Plugins.txt") {
+/// Reuse the spelling Wine is already using on a case-sensitive filesystem.
+pub fn existing_child(dir: &std::path::Path, name: &str) -> std::path::PathBuf {
+    let exact = dir.join(name);
+    if !exact.exists() {
+        if let Ok(entries) = std::fs::read_dir(dir) {
+            if let Some(entry) = entries
+                .flatten()
+                .find(|e| e.file_name().to_string_lossy().eq_ignore_ascii_case(name))
+            {
                 return entry.path();
             }
         }
     }
-    dir.join("Plugins.txt")
+    exact
+}
+
+/// Resolve a known, forward-slash separated asset path. Caller validates
+/// paths coming from external manifests before using this helper.
+pub fn resolve_file(root: &Path, rel: &str) -> PathBuf {
+    rel.split('/')
+        .fold(root.to_path_buf(), |dir, name| existing_child(&dir, name))
+}
+
+pub fn plugins_path(dir: &std::path::Path) -> std::path::PathBuf {
+    existing_child(dir, "Plugins.txt")
 }
 
 /// Validate active optional plugins. The five official masters load implicitly.
@@ -81,88 +95,99 @@ pub fn validate_plugins_text(text: &str, str_plugins: &[String]) -> Result<(), S
     }
 }
 
-/// Find `SkyrimTogether*.esp` (or .esm/.esl) plugins in the game's Data dir.
+pub const STR_PLUGINS: [&str; 2] = ["SkyrimTogether.esp", "SkyrimTogetherQuestPatches.esp"];
+
+/// Only enable official plugins, never similarly named third-party mods.
 pub fn find_str_plugins(data_dir: &std::path::Path) -> Vec<String> {
     let mut out = Vec::new();
     if let Ok(entries) = std::fs::read_dir(data_dir) {
         for entry in entries.flatten() {
             let name = entry.file_name().to_string_lossy().to_lowercase();
-            if name.starts_with("skyrimtogether")
-                && (name.ends_with(".esp") || name.ends_with(".esm") || name.ends_with(".esl"))
-            {
+            if STR_PLUGINS.iter().any(|p| p.eq_ignore_ascii_case(&name)) && entry.path().is_file() {
                 out.push(entry.file_name().to_string_lossy().to_string());
             }
         }
     }
-    out.sort();
+    out.sort_by_key(|n| n.to_ascii_lowercase());
     out
 }
 
-/// Candidate profile folders that may contain Plugins.txt, inside a Proton
-/// prefix user dir or a Windows user profile dir.
-pub fn candidate_profile_dirs(user_dir: &std::path::Path) -> Vec<std::path::PathBuf> {
-    vec![
-        user_dir.join("Documents").join("My Games").join("Skyrim Special Edition"),
-        user_dir
-            .join("AppData")
-            .join("Local")
-            .join("Skyrim Special Edition"),
-        user_dir
-            .join("My Documents")
-            .join("My Games")
-            .join("Skyrim Special Edition"),
-    ]
-    .into_iter()
-    .filter(|p| p.is_dir())
-    .collect()
+use std::path::{Path, PathBuf};
+
+/// The active game's profile. Keep GOG and Steam settings separate even if
+/// both are installed on the same PC.
+struct ProfilePaths {
+    local: PathBuf,
+    documents: Vec<PathBuf>,
 }
 
-/// Every place a Plugins.txt could live for this game install: the Proton
-/// prefix user dir on Linux, the Windows user profile on Windows, nothing on
-/// macOS. Shared by the install pipeline and the readiness checklist.
-#[allow(unused_variables)]
-pub fn candidate_game_profile_dirs(game_dir: &std::path::Path) -> Vec<std::path::PathBuf> {
-    #[cfg(all(unix, not(target_os = "macos")))]
+fn profile_paths(game_dir: &Path) -> Option<ProfilePaths> {
+    // Tests on either platform use a private prefix, never a real user profile.
+    #[cfg(any(test, all(unix, not(target_os = "macos"))))]
     {
-        crate::steam::compat_dir_for(game_dir)
-            .map(|compat| candidate_profile_dirs(&compat.join("pfx/drive_c/users/steamuser")))
-            .unwrap_or_default()
-    }
-    #[cfg(target_os = "windows")]
-    {
-        std::env::var("USERPROFILE")
-            .ok()
-            .map(|user| candidate_profile_dirs(&std::path::PathBuf::from(user)))
-            .unwrap_or_default()
-    }
-    #[cfg(target_os = "macos")]
-    {
-        Vec::new()
-    }
-}
-
-/// The Plugins.txt path current Skyrim (1.6.x) reads, even when it does not
-/// exist yet: the Proton prefix user dir on Linux, `%LOCALAPPDATA%` on
-/// Windows. The legacy `Documents\My Games` locations are only updated,
-/// never created.
-#[allow(unused_variables)]
-pub fn primary_plugins_txt_path(game_dir: &std::path::Path) -> Option<std::path::PathBuf> {
-    #[cfg(all(unix, not(target_os = "macos")))]
-    {
-        crate::steam::compat_dir_for(game_dir).map(|compat| {
-            plugins_path(&compat.join("pfx/drive_c/users/steamuser/AppData/Local/Skyrim Special Edition"))
+        let user = crate::steam::compat_dir_for(game_dir)?.join("pfx/drive_c/users/steamuser");
+        let build = |base: &str| {
+            existing_child(&user.join(base).join("My Games"), "Skyrim Special Edition")
+        };
+        Some(ProfilePaths {
+            local: existing_child(&user.join("AppData/Local"), "Skyrim Special Edition"),
+            documents: vec![build("Documents"), build("My Documents")],
         })
     }
-    #[cfg(target_os = "windows")]
+    #[cfg(all(target_os = "windows", not(test)))]
     {
-        std::env::var("USERPROFILE")
-            .ok()
-            .map(|user| std::path::PathBuf::from(user).join("AppData/Local/Skyrim Special Edition/Plugins.txt"))
+        let name = if crate::platform::windows::is_gog(game_dir) {
+            "Skyrim Special Edition GOG"
+        } else {
+            "Skyrim Special Edition"
+        };
+        let home = std::env::var_os("USERPROFILE").map(PathBuf::from);
+        let documents = directories::UserDirs::new()
+            .and_then(|d| d.document_dir().map(PathBuf::from))
+            .or_else(|| home.as_ref().map(|h| h.join("Documents")))?;
+        let local = std::env::var_os("LOCALAPPDATA")
+            .map(PathBuf::from)
+            .or_else(|| home.map(|h| h.join("AppData/Local")))?;
+        Some(ProfilePaths {
+            local: local.join(name),
+            documents: vec![documents.join("My Games").join(name)],
+        })
     }
-    #[cfg(target_os = "macos")]
+    #[cfg(all(target_os = "macos", not(test)))]
     {
+        let _ = game_dir;
         None
     }
+}
+
+pub fn preferences_path(game_dir: &Path) -> Option<PathBuf> {
+    profile_paths(game_dir)?
+        .documents
+        .iter()
+        .map(|dir| existing_child(dir, "SkyrimPrefs.ini"))
+        .find(|path| path.is_file())
+}
+
+pub fn candidate_game_profile_dirs(game_dir: &Path) -> Vec<PathBuf> {
+    let Some(profile) = profile_paths(game_dir) else {
+        return vec![];
+    };
+    let mut dirs = vec![profile.local];
+    for dir in profile.documents {
+        if dir.is_dir()
+            && !dirs.iter().any(|p| {
+                p.canonicalize()
+                    .is_ok_and(|real| Some(real) == dir.canonicalize().ok())
+            })
+        {
+            dirs.push(dir);
+        }
+    }
+    dirs
+}
+
+pub fn primary_plugins_txt_path(game_dir: &Path) -> Option<PathBuf> {
+    Some(plugins_path(&profile_paths(game_dir)?.local))
 }
 
 #[cfg(test)]

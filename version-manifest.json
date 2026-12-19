@@ -1,5 +1,5 @@
 {
-  "$comment": "Known-good fingerprints for the files STR Launcher installs. sha256+size pairs were captured from the official Nexus archives; update when a new version ships. 'size' lets the verifier reject corrupted files without hashing, and lets the quick (UI checklist) pass skip huge archives.",
+  "$comment": "STR 1.8.4 executable and plugin hashes are for Nexus main file 824269 only. ResourcePack files belong to the base game. Game targets follow Nexus mod 69993 Files.",
   "str": {
     "nexus_mod_id": 69993,
     "versions": {
@@ -17,6 +17,18 @@
           "Data/_ResourcePack.bsa": {
             "sha256": "22527a90587773e35f9e54ffc86a0bb26c7fea523b6254152e121e0ced949619",
             "size": 916509890
+          },
+          "Data/SkyrimTogether.esp": {
+            "sha256": "3196266aa29855574bda48335da9ab2f18ad33a80eee116400da7c5c81c93d7e",
+            "size": 6420
+          },
+          "Data/SkyrimTogetherQuestPatches.esp": {
+            "sha256": "49052f94e77a1fd430abc4f63f3f784200b2025ccce7bdfcf4212a62797e9a6a",
+            "size": 4984
+          },
+          "Data/scripts/SkyrimTogetherVerifyLaunchScript.pex": {
+            "sha256": "9e2b253963c4fcfc7395f21674675501c06aba577f879bf9ebb2784ea452a518",
+            "size": 1057
           }
         }
       }
@@ -31,6 +43,14 @@
           "Data/SKSE/Plugins/versionlib-1-6-1170-0.bin": {
             "sha256": "c4093c569a3c83b26587f4b9ea4c55de9ae6e73b84a2af9fb3fbd30e2fe0d452",
             "size": 795129
+          },
+          "Data/SKSE/Plugins/versionlib-1-6-1179-0.bin": {
+            "sha256": "3ee46b2f3a8a24b9cda1f2aa63b0f0f47dea347e52701a6739327e5ea1b5838e",
+            "size": 796422
+          },
+          "Data/SKSE/Plugins/versionlib-1-7-104-0.bin": {
+            "sha256": "8aab3dd251d135b849bd983f86a4a205c920fa3e81f8e30c0e63ccfef9423842",
+            "size": 2263132
           }
         }
       }
@@ -38,23 +58,28 @@
   },
   "game_versions": [
     {
+      "runtime": "1.7.104",
+      "str_versions": [
+        "1.8.4"
+      ],
+      "client": "Main",
+      "note": "Steam · Main Files"
+    },
+    {
       "runtime": "1.6.1170",
-      "str_versions": ["1.8.4"],
-      "supported": true,
-      "note": "Current Steam runtime — the tested baseline."
+      "str_versions": [
+        "1.8.4"
+      ],
+      "client": "Legacy",
+      "note": "Steam · Optional Files for 1.6.1170"
     },
     {
-      "runtime": "1.6.640+",
-      "str_versions": ["1.8.0", "1.8.1", "1.8.2", "1.8.3", "1.8.4"],
-      "supported": true,
-      "note": "Skyrim Together Reborn 1.8 requires SSE runtime 1.6.640 or newer; every 1.6.640+ build works."
-    },
-    {
-      "runtime": "<1.6.640",
-      "str_versions": [],
-      "supported": false,
-      "note": "Too old — let Steam update the game before installing STR."
+      "runtime": "1.6.1179",
+      "str_versions": [
+        "1.8.4"
+      ],
+      "client": "Legacy",
+      "note": "GOG on Windows · Optional Files for 1.6.1170"
     }
-  ],
-  "min_runtime": "1.6.640"
+  ]
 }

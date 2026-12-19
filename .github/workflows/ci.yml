@@ -15,43 +15,53 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: clippy
       - name: Install wayland/x11 dev bits (winit)
         run: |
           sudo apt-get update
-          sudo apt-get install -y libwayland-dev libxkbcommon-dev libx11-dev libxcb1-dev libxrandr-dev libxi-dev libgl1-mesa-dev
+          sudo apt-get install -y libwayland-dev libxkbcommon-dev libx11-dev libxcb1-dev libxrandr-dev libxi-dev libgl1-mesa-dev libfuse2
       - name: Clippy (deny warnings)
-        run: cargo clippy -- -D warnings
+        run: cargo clippy --locked --all-targets -- -D warnings
       - name: Tests
-        run: cargo test
-      - name: Build
-        run: cargo build --release
-      - name: Package AppImage
-        run: |
-          sudo apt-get install -y libfuse2
-          scripts/make-appimage.sh dist
+        run: cargo test --locked
+      - name: Test build identifiers
+        run: python3 -B scripts/test_build.py
+      - name: Package launcher
+        id: build
+        run: python3 scripts/build.py
       - uses: actions/upload-artifact@v4
         with:
-          name: str-launcher-linux
+          name: ${{ steps.build.outputs.name }}
+          if-no-files-found: error
           path: |
-            target/release/str-launcher
-            dist/STR-Launcher.AppImage
+            dist/${{ steps.build.outputs.name }}
+            dist/${{ steps.build.outputs.asset }}
 
   windows:
-    name: Windows — clippy, build
+    name: Windows — clippy, tests, build
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: clippy
       - name: Clippy (deny warnings)
-        run: cargo clippy -- -D warnings
-      - name: Build
-        run: cargo build --release
+        run: cargo clippy --locked --all-targets -- -D warnings
+      - name: Tests
+        run: cargo test --locked
+      - name: Test build identifiers
+        run: python -B scripts/test_build.py
+      - name: Package launcher
+        id: build
+        run: python scripts/build.py
       - uses: actions/upload-artifact@v4
         with:
-          name: str-launcher-windows
-          path: target/release/str-launcher.exe
+          name: ${{ steps.build.outputs.name }}
+          if-no-files-found: error
+          path: dist/${{ steps.build.outputs.asset }}

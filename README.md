@@ -1,140 +1,184 @@
 # STR Launcher
 
-**Play Skyrim Together Reborn with your friends — on Windows or Linux — in one
-click.** No Vortex, no MO2, no manual file shuffling: STR Launcher finds your
-Skyrim, installs the mod, and gets you into a multiplayer session.
+Install, check and launch Skyrim Together Reborn (STR) on Windows or Linux.
+The launcher installs directly into your game folder. Disable other STR
+deployments in Vortex or Mod Organizer 2 before using it.
 
 ![STR Launcher](assets/screenshot.png)
 
-## What you need
+## Which files do I need?
 
-- **Skyrim Special Edition (Steam, v1.6 or newer)** — launch it once through
-  Steam first (reach the main menu, then quit). The Anniversary Upgrade DLC is
-  *not* needed, and is best disabled.
-- A free [Nexus Mods](https://www.nexusmods.com) account.
-- Windows 8.1+ or Linux (Steam Deck works great).
+Use the exact SkyrimSE.exe build shown in **Info**. The
+[STR 1.8.4 download page](https://www.nexusmods.com/skyrimspecialedition/mods/69993?tab=files)
+lists newer builds than the [setup guide](https://wiki.tiltedphoques.com/tilted-online/guides/getting-started).
+The launcher follows the file listing for client selection.
+
+| Skyrim Special Edition | STR ZIP | Platform |
+| --- | --- | --- |
+| 1.7.104 | Main Files | Steam on Windows or Linux |
+| 1.6.1170 | Optional Files → Skyrim Together Reborn for 1.6.1170 | Steam on Windows or Linux |
+| 1.6.1179 | Same optional file for 1.6.1170 | GOG on Windows |
+
+Pick **one** client ZIP and [Address Library All in One](https://www.nexusmods.com/skyrimspecialedition/mods/32444?tab=files).
+The launcher checks the database for your exact runtime inside the archive.
+[SKSE itself is optional](https://wiki.tiltedphoques.com/tilted-online/guides/client-setup/using-modorganizer2-mo2/utilities/address-library-for-skse).
+The Anniversary Upgrade DLC is unnecessary. Disable it for the recommended
+setup. Epic, Game Pass, VR, classic Skyrim and downgraded 1.5 builds are
+unsupported, even if a game folder is detected. Linux client support is a
+community Proton setup. The setup guide recommends Steam.
 
 ## Quick start
 
-1. **Download STR Launcher** from the
-   [releases page](https://github.com/CyrixJD115/Skyrim-TR/releases) and run it.
-   It finds your Skyrim install automatically.
-2. **Paste your Nexus API key** (Settings → Nexus Mods) so it can download the
-   mods for you: get it from your
-   [Nexus account settings](https://www.nexusmods.com/users/account?tab=api)
-   → *Generate personal key*. One time only, stored on your PC.
-3. Press **Install Skyrim Together Reborn** and wait for the readiness
-   checklist to go green — it checks everything (game version, Address
-   Library, plugins, Proton) so nothing fails silently.
-4. Press **Launch Together**. In-game, press **F2** to open the multiplayer
-   menu, create a party, and invite your friends.
+1. Start an unmodified game once through Steam (or GOG on Windows). Reach
+   the main menu and quit. This creates SkyrimPrefs.ini and, on Linux, the
+   game's Proton prefix. See [first launch](https://wiki.tiltedphoques.com/tilted-online/guides/client-setup/initial-setup/launching-the-game).
+2. Get [STR Launcher](https://github.com/CyrixJD115/Skyrim-Together-Reborn-Launcher/releases).
+   Confirm the detected folder in **Settings**. Select the folder containing
+   SkyrimSE.exe if necessary.
+3. Under **Settings → Offline mode**, select both original ZIPs. For automatic
+   downloads, use your [Nexus personal API key](https://www.nexusmods.com/settings/api-keys)
+   if your account allows direct downloads. The key is saved locally in
+   config.json. Avoid sharing this file. An offline selection takes priority
+   over a Nexus download. Linux may still need to download GE-Proton.
+4. Press **Install Skyrim Together** or **Reinstall**. Expand **Launch readiness**
+   to review outstanding issues. If prompted, close any running games before
+   confirming the Steam restart. Use **Refresh checks** after making changes.
+5. Select **Launch Together**. Start a fresh character and finish Helgen
+   before connecting. Press **F2** or **Right Ctrl**, then Connect. Use the
+   same STR release as the host and other players. Read the
+   [play guide](https://wiki.tiltedphoques.com/tilted-online/general-information/playguide)
+   before starting quests together.
 
-> ⚠️ Finish the Helgen intro *before* connecting to a server — see the
-> official [play guide](https://wiki.tiltedphoques.com/tilted-online/general-information/playguide)
-> (one minute, well worth it).
+**Upgrading from an older launcher?** Reinstall once using the complete ZIP.
+Some earlier versions copied only the client folder, leaving both ESP files,
+scripts, meshes and behaviors out of Data. Reinstall repairs those files and
+enables the two official plugins after _ResourcePack.esl. Extra active plugins
+are reported and left for you to review.
 
-### No API key? Offline mode
+## Mouse and keyboard recovery
 
-Download the two archives manually —
-[Skyrim Together Reborn](https://www.nexusmods.com/skyrimspecialedition/mods/69993?tab=files)
-and
-[Address Library](https://www.nexusmods.com/skyrimspecialedition/mods/32444?tab=files) —
-drop them in under Settings → Offline mode, and press Install. No key needed.
+If Skyrim shows controller prompts or ignores the keyboard and mouse when a
+controller or virtual gamepad is present, quit Skyrim and choose **Client →
+Keyboard + Mouse**. Restart the game. This switches `[MAIN] bGamepadEnable`
+to `0` in the existing SkyrimPrefs.ini, a [community workaround](https://steamcommunity.com/app/489830/discussions/0/4339861336971236343/).
+It disables Skyrim gamepad input, including the built-in Steam Deck controller.
+**Controller** re-enables it. **Restore input** restores the initial setting
+from `SkyrimPrefs.ini.str-launcher-backup` alongside the preferences file.
+This is an explicit preference shared with the base game and independent of
+install and uninstall. The launcher leaves Steam Input mappings alone.
 
-### Playing with friends
+- **Windows** uses the system Documents folder, including redirects, under
+  `My Games/Skyrim Special Edition`. GOG uses `Skyrim Special Edition GOG`.
+- **Linux** uses the selected library's `steamapps/compatdata/489830/pfx/drive_c/users/steamuser/Documents/My Games/Skyrim Special Edition`
+  with a My Documents fallback. Check the controller layout for the Steam entry
+  you actually started. On Deck, bind a button to F2 for the multiplayer menu.
+- **Lost control during a quest?** Close the overlay with F2 or Right Ctrl.
+  In [STR 1.8.4](https://www.nexusmods.com/skyrimspecialedition/mods/69993),
+  try **F3 → Restore player controls**. F2 can reveal the cursor in the debug
+  menu. Some versions of Proton intercept F3. See the
+  [SteamDeckSTR guide](https://github.com/Cyphs/SteamDeckSTR) for Linux notes.
 
-- **Same network / internet:** one of you hosts. Open the **Server** tab, download
-  the dedicated server, press start, and friends connect with your IP
-  (Settings let you set the port, name and password).
-- Keep it simple: create **one party** per playthrough and let one person lead
-  the quests — the game syncs quests through the party.
+## Linux and Steam Deck
 
-## Good to know
+GE-Proton10-34 is the default. Wine 11 builds can close STR 1.8 at startup.
+Check both **Proton tool** and **Steam compatibility**. Clear stale custom
+launch options. Flatpak Steam needs access to your chosen library.
 
-- **Nothing is deleted without a backup.** Removed Creation Club content goes
-  to `str-cc-backup/`, and a manifest in the game folder records every file the
-  launcher touched — **Undo** restores your Skyrim to exactly how it was
-  (including the registry keys and Steam library entry on Windows).
-- **GOG / Epic / Heroic?** On Windows the launcher also finds Skyrim in GOG
-  Galaxy, the Epic Games Launcher, Heroic and common manual install locations;
-  the Steam library entry works there too. Steam detection and the Steam launch
-  integrations remain Steam-only (the mod itself is built for Steam), but the
-  installer still works: point it at your `SkyrimSE.exe` under Settings →
-  Game → Browse.
-- **Linux:** the launcher pins **GE-Proton 10** automatically (GE-Proton 11+
-  crashes Skyrim Together 1.8 — selecting one shows a hard warning) and offers
-  two launch modes — replace the Skyrim launcher, or add a separate
-  *"Skyrim Together Reborn"* entry to your Steam library with its own artwork.
-  Both are fully reversible with Undo. While Steam is running, changing the
-  compatibility tool waits for your explicit **Restart Steam** click instead of
-  force-restarting, and Flatpak Steam installs are handled too.
-- **Server hosting:** the Server tab shows every LAN address with the
-  configured port (one-click copy), validates `STServer.ini` fields, and ships
-  copy-paste firewall commands (Windows Firewall / ufw / firewalld). The
-  server downloads from Nexus first and falls back to the official
-  TiltedPhoques GitHub release without an API key.
-- **A diagnostics log** is written to the launcher's config folder
-  (`launcher.log`, rotated) and records every activity-pane line plus any
-  crash — attach it when reporting problems. The launcher also checks
-  [releases](https://github.com/CyrixJD115/Skyrim-Together-Reborn-Launcher/releases)
-  at startup and shows a banner when a newer version exists; it never updates
-  itself.
-- **File integrity:** installed STR files are verified against a
-  signed-off manifest of known-good hashes (`version-manifest.json`); the
-  readiness checklist flags mismatches.
+- **Replace the Skyrim launcher** keeps the original as _SkyrimSELauncher.exe
+  and links SkyrimSELauncher.exe to STR. Steam starts multiplayer. The
+  launcher's **Launch Skyrim** button bypasses this link with Proton.
+- **Add a separate Steam game** keeps the original launcher and registers
+  a multiplayer script using Skyrim's 489830 prefix. Both modes share Data
+  and settings. Launching Skyrim directly does not remove deployed files.
 
-## Command line (headless)
+## Host a server
 
-The same pipelines run without the GUI — handy for scripts and CI:
+Use **Server → Use Offline ZIP** to select the same STR ZIP, then **Install
+Server**. It includes SkyrimTogetherServer.exe. Check the port and password
+and press **Launch Server**. A local player connects to `127.0.0.1:10578`
+with the default port. Friends on the same network can copy the LAN address.
+The firewall notes show commands for the configured UDP port and never run
+them. Stop the server before changing settings or updating. Server updates
+keep STServer.ini and retain the preceding server folder in `server-previous`.
+See [server configuration](https://wiki.tiltedphoques.com/tilted-online/guides/server-guide/server-configuration).
+
+## Diagnostics and recovery
+
+- **Install** checks archive layout, runtime and Address Library before
+  replacing the client. It saves a file list in `.str-launcher-manifest.json`
+  and keeps displaced files under `.str-launcher-originals`. **Uninstall**
+  removes managed files and restores those originals and backed-up bundled
+  Creation Club files. Keep a separate backup of modded game profiles and saves.
+- **File integrity** compares known files with `version-manifest.json`.
+  Large archives get a size check in the UI and a full hash on install.
+  The current STR executable fingerprint covers the 1.7.104 main file.
+  The optional 1.6 client is checked for compatibility and file layout.
+- **Launch readiness** lists the active profile, missing files and required
+  actions. Diagnostic reports include local paths. Review them before
+  sharing. The rotating `launcher.log` is in the launcher config folder.
+- If Steam file verification restores Creation Club files or the original
+  launcher, run **Reinstall**. Check **Settings → Check updates** for
+  matching STR and Address Library downloads.
+
+## Command line
 
 ```bash
-str-launcher --headless install --game-dir "/path/Skyrim Special Edition"   --offline-str str.zip --offline-al addresslibrary.zip
+str-launcher --version
+str-launcher --headless check --game-dir "/path/to/Skyrim Special Edition"
+str-launcher --headless check --json
+str-launcher --headless install --offline-str str.zip --offline-al addresslibrary.zip
+str-launcher --headless input --mode keyboard
+str-launcher --headless input --mode controller
+str-launcher --headless input --mode restore
 str-launcher --headless launch
-str-launcher --headless server --offline-server server.zip
-str-launcher --headless --help   # all options
+str-launcher --headless server --offline-server str.zip
+str-launcher --headless --help
 ```
 
-Exit codes: 0 success, 1 pipeline failure, 2 bad usage. (On Windows the app is
-a GUI binary — run headless mode from a terminal.)
-
-## Troubleshooting
-
-- **"Not purely vanilla" warning** — Run Install again with the current launcher.
-  It repairs the active Proton profile’s plugin list and required load order.
-  Keep Creation Club cleanup enabled. The readiness checklist reports remaining
-  extra or inactive plugins; disable additional mods separately. Steam updates
-  or file verification can restore Creation Club files, requiring cleanup again.
-- **"Skyrim Together is not running!"** — Press **Undo**, then **Install** again.
-- **Crash on connect** — All players must run the same STR version (use
-  *Check updates*). The launcher already removes bundled Creation Club content;
-  don't add other mods — they're the #1 cause of crashes with Skyrim Together.
-- **Steam Deck black screen** — Remove any old custom launch options for
-  Skyrim in Steam (this launcher doesn't need them).
-- **Wrong Proton in use** — Steam → Skyrim → Properties → Compatibility → pick
-  *GE-Proton 10*. The launcher normally sets this for you.
-
-The activity pane in the launcher logs every step; Downloads are reachable via
-Settings → Open downloads.
-
----
+Run with Steam closed to apply Steam integration in one headless install.
+Exit codes are 0 for success, 1 for a failed check or operation, and 2 for bad
+usage. On Windows, use a terminal and redirect output for a saved report.
 
 ## Building from source
 
-Requires Rust 1.77+ (stable).
+Use stable Rust, Python 3 and a full Git checkout. Linux also needs Wayland
+and X11 development packages, curl and FUSE for AppImage packaging. Windows
+CI uses MSVC. Run the same packaging command as CI from the repository root.
 
 ```bash
-# Linux (needs wayland/x11 dev bits; on Arch:
-#   pacman -S base-devel wayland libxkbcommon libx11)
-cargo build --release
-
-# Windows (MSVC environment)
-cargo build --release
+# Linux
+python3 scripts/build.py
+# Windows
+python scripts/build.py
+# Windows from Linux with the GNU Rust target and MinGW installed
+python3 scripts/build.py --target x86_64-pc-windows-gnu
 ```
 
-The binary is self-contained — no installer, no runtime dependencies.
-Every push to `main` is built by CI for
-[Windows and Linux](.github/workflows/ci.yml); binaries land in the run's
-artifacts.
+The packaged files go to `dist/`. For example, a clean build of commit 40
+produces `STR-Launcher-v0.1.2-c40-1d4d867-Windows.exe` or
+`STR-Launcher-v0.1.2-c40-1d4d867-Linux.AppImage`. Each ZIP contains the
+matching executable. Linux also gets a standalone binary.
+
+- `v0.1.2` comes from Cargo.toml. `c40` counts all commits reachable from
+  HEAD. `1d4d867` is the first seven characters of the Git commit hash.
+- A suffix like `-d8ab125` distinguishes uncommitted edits, including new
+  untracked files. Check **Info** or run the executable with `--version`
+  to identify a renamed build.
+- The [release workflow](.github/workflows/release.yml) requires a clean
+  checkout at a matching `v<version>` tag. It verifies that both ZIPs share
+  a build ID before uploading to GitHub and Nexus.
+
+`scripts/make-appimage.sh [output-dir]` uses the same packaging process.
+Plain `cargo build --locked --release` leaves the usual development binary
+in Cargo's target directory with a `-local` label.
+
+Run the [CI checks](.github/workflows/ci.yml) locally with these commands.
+
+```bash
+cargo clippy --locked --all-targets -- -D warnings
+cargo test --locked
+python3 -B scripts/test_build.py
+```
 
 ## Credits
 

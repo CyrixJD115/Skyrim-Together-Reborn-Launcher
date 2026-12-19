@@ -5,7 +5,7 @@ use iced::{Element, Length};
 
 use super::widgets::{card, kv, muted, ornament, link_btn, section_title, LINK_NEXUS, LINK_PLAYGUIDE, LINK_WIKI};
 use super::{App, Message};
-use crate::paths::APP_VERSION;
+use crate::paths::BUILD_VERSION;
 
 pub fn info_tab(app: &App) -> Element<'_, Message> {
     let mut page = column![].spacing(14);
@@ -30,7 +30,7 @@ pub fn info_tab(app: &App) -> Element<'_, Message> {
     left = left.push(kv(
         "Creation Club",
         if app.cc_present {
-            "present (cleaned on install)".to_string()
+            "present".to_string()
         } else {
             "clean".to_string()
         },
@@ -72,7 +72,7 @@ pub fn info_tab(app: &App) -> Element<'_, Message> {
             .map(|i| i.game_dir.display().to_string())
             .collect::<Vec<_>>()
             .join("  •  ");
-        setup = setup.push(muted(format!("Steam libraries with Skyrim: {list}")));
+        setup = setup.push(muted(format!("Detected installations: {list}")));
     }
     page = page.push(card(setup));
 
@@ -81,23 +81,9 @@ pub fn info_tab(app: &App) -> Element<'_, Message> {
     if !matrix.game_versions.is_empty() {
         let mut compat = column![].spacing(6);
         compat = compat.push(section_title("Compatibility"));
-        compat = compat.push(muted(format!(
-            "Skyrim Together Reborn {} needs an SSE runtime of {} or newer.",
-            matrix
-                .str
-                .versions
-                .keys()
-                .next_back()
-                .map(String::as_str)
-                .unwrap_or("1.8"),
-            matrix.min_runtime.as_deref().unwrap_or("1.6.640"),
-        )));
+        compat = compat.push(muted("Match the client to SkyrimSE.exe. Install Address Library All in One. SKSE and the paid Anniversary Upgrade are optional."));
         for row_data in &matrix.game_versions {
-            let (color, mark) = if row_data.supported {
-                (crate::ui::SUCCESS_BRIGHT, "✓")
-            } else {
-                (crate::ui::DANGER_BRIGHT, "✕")
-            };
+            let (color, mark) = (crate::ui::SUCCESS_BRIGHT, "✓");
             let supports = if row_data.str_versions.is_empty() {
                 "no STR version".to_string()
             } else {
@@ -141,7 +127,7 @@ pub fn info_tab(app: &App) -> Element<'_, Message> {
 
     page = page.push(ornament());
     page = page.push(muted(format!(
-        "Runs fully offline after setup · Works with Steam, Proton and GE-Proton · v{APP_VERSION}"
+        "STR Launcher v{BUILD_VERSION} · Windows · Linux and Steam Deck via Proton"
     )));
 
     page.into()

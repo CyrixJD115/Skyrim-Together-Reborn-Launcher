@@ -44,7 +44,8 @@ pub struct ModVersion {
 
 #[derive(Debug, Clone, Deserialize)]
 pub struct ModSection {
-    pub nexus_mod_id: u64,
+    #[serde(rename = "nexus_mod_id")]
+    pub _nexus_mod_id: u64,
     /// Version label ("1.8.4", "13") → version entry.
     pub versions: BTreeMap<String, ModVersion>,
 }
@@ -53,7 +54,7 @@ pub struct ModSection {
 pub struct GameVersionRow {
     pub runtime: String,
     pub str_versions: Vec<String>,
-    pub supported: bool,
+    pub client: crate::runtime::Client,
     #[serde(default)]
     pub note: String,
 }
@@ -64,9 +65,6 @@ pub struct VersionManifest {
     pub address_library: ModSection,
     #[serde(default)]
     pub game_versions: Vec<GameVersionRow>,
-    /// Oldest SSE runtime STR 1.8 accepts.
-    #[serde(default)]
-    pub min_runtime: Option<String>,
 }
 
 /// The embedded manifest, parsed once.
@@ -96,11 +94,8 @@ pub async fn latest() -> (VersionManifest, &'static str) {
 
 /// Find the manifest entry for an installed version label. Tolerates the two
 /// shapes a label arrives in: `1.8.4` (Nexus) and `1.8.4.0` (PE resource) —
-/// a manifest key that is a numeric prefix of the label matches.
-pub fn lookup_version<'a>(
-    section: &'a ModSection,
-    label: &str,
-) -> Option<&'a ModVersion> {
+/// accept a zero PE revision but never match a different build.
+pub fn lookup_version<'a>(section: &'a ModSection, label: &str) -> Option<&'a ModVersion> {
     let normalize = |v: &str| v.trim().trim_start_matches('v').to_lowercase();
     let want = normalize(label);
     if let Some(found) = section.versions.get(&want) {
@@ -112,9 +107,40 @@ pub fn lookup_version<'a>(
         .iter()
         .find(|(key, _)| {
             let key = normalize(key);
-            key == want_trimmed || want.starts_with(&format!("{key}."))
+            key == want_trimmed
         })
         .map(|(_, v)| v)
+}
+
+/// Apply fingerprints only to the matching archive variant. An optional
+/// 1.6 client has the same version label as the 1.7 main file.
+pub fn fingerprints<'a>(
+    manifest: &'a VersionManifest,
+    runtime: &GameVersionRow,
+    label: Option<&str>,
+    file_id: Option<u64>,
+    al_label: Option<&str>,
+) -> Vec<&'a ModVersion> {
+    let mut versions = Vec::new();
+    if let Some(entry) = label.and_then(|v| lookup_version(&manifest.str, v)) {
+        if runtime.client == crate::runtime::Client::Main
+            && (file_id.is_none() || entry.nexus_file_id == file_id)
+        {
+            versions.push(entry);
+        }
+    }
+    if let Some(entry) = al_label.and_then(|v| lookup_version(&manifest.address_library, v)) {
+        versions.push(entry);
+    }
+    versions
+}
+
+pub fn issues(versions: &[&ModVersion], root: &Path, quick: bool) -> Vec<FileCheck> {
+    versions
+        .iter()
+        .flat_map(|v| verify_files(v, root, quick))
+        .filter(|check| !matches!(check, FileCheck::Ok(_)))
+        .collect()
 }
 
 /// One verification finding.
@@ -127,6 +153,7 @@ pub enum FileCheck {
     HashMismatch { path: String },
     /// File we installed is gone.
     Missing(String),
+    Unreadable(String, String),
 }
 
 /// Verify the files listed in `version` against `root` (a game dir or a
@@ -139,11 +166,13 @@ pub fn verify_files(
 ) -> Vec<FileCheck> {
     let mut out = Vec::new();
     for (rel, fingerprint) in &version.files {
-        let Some(rel_path) = safe_rel_path(rel) else {
+        if safe_rel_path(rel).is_none() {
             continue;
-        };
-        let path = root.join(rel_path);
-        let actual_size = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(u64::MAX);
+        }
+        let path = crate::plugins::resolve_file(root, rel);
+        let actual_size = std::fs::metadata(&path)
+            .map(|m| m.len())
+            .unwrap_or(u64::MAX);
         if actual_size == u64::MAX {
             out.push(FileCheck::Missing(rel.clone()));
             continue;
@@ -167,7 +196,7 @@ pub fn verify_files(
                 out.push(FileCheck::Ok(rel.clone()));
             }
             Ok(_) => out.push(FileCheck::HashMismatch { path: rel.clone() }),
-            Err(e) => tracing::warn!("could not hash {}: {e}", path.display()),
+            Err(e) => out.push(FileCheck::Unreadable(rel.clone(), e)),
         }
     }
     out
@@ -181,36 +210,13 @@ impl std::fmt::Display for FileCheck {
                 f,
                 "{path} has the wrong size ({actual} bytes, expected {expected})"
             ),
-            FileCheck::HashMismatch { path } => write!(f, "{path} does not match the manifest hash"),
+            FileCheck::HashMismatch { path } => {
+                write!(f, "{path} does not match the manifest hash")
+            }
+            FileCheck::Unreadable(path, e) => write!(f, "Cannot verify {path} ({e})"),
             FileCheck::Missing(path) => write!(f, "{path} is missing"),
         }
     }
-}
-
-/// Is a game runtime version (e.g. `1.6.1170.0`) at least `min` (e.g.
-/// `1.6.640`, from the manifest)? Numeric, length-independent; unparsable
-/// input returns false (fail closed) unless `min` itself is unparsable.
-pub fn runtime_meets_min(version: &str, min: &str) -> bool {
-    let parts = |v: &str| -> Vec<u64> {
-        v.trim()
-            .trim_start_matches('v')
-            .split('.')
-            .map(|p| p.parse().unwrap_or(0))
-            .collect()
-    };
-    let v = parts(version);
-    let m = parts(min);
-    if m.is_empty() {
-        return false;
-    }
-    for i in 0..m.len() {
-        let a = v.get(i).copied().unwrap_or(0);
-        let b = m.get(i).copied().unwrap_or(0);
-        if a != b {
-            return a > b;
-        }
-    }
-    true
 }
 
 /// SHA-256 of a file, hex encoded.
@@ -242,8 +248,7 @@ mod tests {
         assert!(v.files.contains_key("SkyrimTogether.exe"));
         assert!(v.files.contains_key("Data/_ResourcePack.esl"));
         assert!(lookup_version(&manifest.address_library, "13").is_some());
-        assert!(manifest.game_versions.iter().any(|g| g.supported));
-        assert_eq!(manifest.min_runtime.as_deref(), Some("1.6.640"));
+        assert_eq!(manifest.game_versions.len(), 3);
     }
 
     #[test]
@@ -340,19 +345,6 @@ mod tests {
         assert!(matches!(full[0], FileCheck::HashMismatch { .. }));
 
         let _ = std::fs::remove_dir_all(&root);
-    }
-
-    #[test]
-    fn runtime_minimum_matches_the_compatibility_matrix() {
-        let min = embedded().min_runtime.clone().unwrap();
-        assert!(runtime_meets_min("1.6.1170.0", &min));
-        assert!(runtime_meets_min("1.6.640", &min));
-        assert!(runtime_meets_min("1.7.0.0", &min)); // newer major/minor
-        assert!(!runtime_meets_min("1.6.353", &min));
-        assert!(!runtime_meets_min("1.5.97.0", &min));
-        // Length independence: "1.6" parses as (1,6) which is below (1,6,640).
-        assert!(!runtime_meets_min("1.6", &min));
-        assert!(!runtime_meets_min("garbage", &min));
     }
 
     #[test]

@@ -27,14 +27,70 @@ impl App {
         self.game_path_input = p.display().to_string();
         self.steam_root = None;
         self.cfg.active_mut().game_dir = Some(p.clone());
+        self.pending_steam = None;
+        self.pending_shortcut = None;
         self.save_cfg();
         self.banner = Some(Banner::Info(format!("Game folder set to {}", p.display())));
         self.refresh_probe();
     }
 
+    fn load_profile(&mut self) {
+        let active = self.cfg.active();
+        self.game_dir = active.game_dir.clone();
+        self.game_path_input = self
+            .game_dir
+            .as_ref()
+            .map(|p| p.display().to_string())
+            .unwrap_or_default();
+        self.proton_selected = Some(
+            active
+                .proton_tool
+                .clone()
+                .unwrap_or_else(crate::proton::default_tool_name),
+        );
+        self.offline[0] = None;
+        self.offline[1] = None;
+        self.pending_steam = None;
+        self.pending_shortcut = None;
+        self.refresh_probe();
+    }
+
     pub fn update(&mut self, message: Message) -> Task<Message> {
+        if self.busy()
+            && matches!(
+                message,
+                Message::ProfilePicked(_)
+                    | Message::ProfileNew
+                    | Message::ProfileDelete
+                    | Message::GameDirPicked(_)
+                    | Message::GamePathSubmitted
+                    | Message::ProtonPicked(_)
+                    | Message::LaunchModePicked(_)
+            )
+        {
+            return Task::none();
+        }
         match message {
             Message::Noop => Task::none(),
+            Message::RefreshChecks => {
+                self.refresh_probe();
+                self.show_checks = true;
+                Task::none()
+            }
+            Message::InputMode(action) => {
+                if self.busy() {
+                    return Task::none();
+                }
+                let result = self
+                    .game_dir_or_err()
+                    .and_then(|dir| crate::input::apply(&dir, action));
+                self.banner = Some(match result {
+                    Ok(info) => Banner::Info(info),
+                    Err(err) => Banner::Error(err),
+                });
+                self.refresh_probe();
+                Task::none()
+            }
 
             Message::Loaded(result) => {
                 let super::LoadResult { dirs, cfg, installs, proton_names, lan_ips } = *result;
@@ -45,7 +101,6 @@ impl App {
                     .iter()
                     .find(|n| n.starts_with("GE-Proton10"))
                     .cloned()
-                    .or_else(|| self.proton_names.first().cloned())
                     .or_else(|| Some(crate::proton::default_tool_name()));
                 match dirs {
                     Ok(d) => {
@@ -110,11 +165,7 @@ impl App {
                     }
                     None => {
                         self.banner = Some(Banner::Error(
-                            "Skyrim Special Edition was not found in any Steam library (all\n\
-                             libraryfolders.vdf lists + common mount points were scanned).\n\
-                             \u{2022} Steam users: install the game through Steam, then Re-detect.\n\
-                             \u{2022} GOG / Epic / Heroic / manual installs: auto-detection is Steam-only \u{2014}\n\
-                             set the game folder under Advanced \u{2192} Game folder override."
+                            "Skyrim Special Edition was not detected. Select the folder containing SkyrimSE.exe under Settings → Game."
                                 .into(),
                         ));
                     }
@@ -127,6 +178,9 @@ impl App {
                 Ok(params) => {
                     self.cfg.nexus_api_key = self.api_key.trim().to_string();
                     self.save_cfg();
+                    self.banner = None;
+                    self.pending_steam = None;
+                    self.pending_shortcut = None;
                     self.phase = Phase::Installing;
                     self.progress = None;
                     self.step_label = "Preparing…".into();
@@ -141,6 +195,8 @@ impl App {
 
             Message::Undo => match self.build_params() {
                 Ok(params) => {
+                    self.pending_steam = None;
+                    self.pending_shortcut = None;
                     self.phase = Phase::Undoing;
                     self.push_log("── Undo: removing Skyrim Together Reborn ──");
                     pipe_task(move |tx| str_install::undo(params, tx))
@@ -166,11 +222,25 @@ impl App {
                         ));
                     }
                     PipeEvent::Log(line) => self.push_log(line),
-            #[cfg(all(unix, not(target_os = "macos")))]
-            PipeEvent::NeedsSteamRestart { steam_root, tool } => {
-                self.pending_steam = Some((steam_root, tool));
-            }
+                    #[cfg(all(unix, not(target_os = "macos")))]
+                    PipeEvent::NeedsSteamRestart { steam_root, tool } => {
+                        self.pending_steam = Some((steam_root, tool));
+                    }
+                    PipeEvent::DeferredShortcut(op) => self.pending_shortcut = Some(op),
                     PipeEvent::Done(result) => {
+                        if self.phase == Phase::ApplyingSteam {
+                            self.phase = Phase::Idle;
+                            self.banner = Some(match result {
+                                Ok(_) => {
+                                    self.pending_shortcut = None;
+                                    self.pending_steam = None;
+                                    Banner::Info("Steam changes applied.".into())
+                                }
+                                Err(err) => Banner::Error(err),
+                            });
+                            self.refresh_checks();
+                            return Task::none();
+                        }
                         let was_server_get = self.phase == Phase::GettingServer;
                         match &result {
                             Ok(_) if was_server_get => tracing::info!("server pipeline finished"),
@@ -183,8 +253,7 @@ impl App {
                             Ok(_summary) if was_server_get => {
                                 self.server_installed = true;
                                 self.banner = Some(Banner::Info(
-                                    "Dedicated server installed. Run it once to generate \
-                                     config/STServer.ini, then press Reload in the Server section."
+                                    "Server installed. Check the settings before starting it."
                                         .into(),
                                 ));
                                 self.refresh_probe();
@@ -209,6 +278,8 @@ impl App {
                                 }));
                                 if let Some(dir) = self.game_dir.clone() {
                                     let manifest = config::InstallManifest::load(&dir);
+                                    self.cfg.active_mut().game_dir = Some(dir);
+                                    self.cfg.active_mut().steam_root = self.steam_root.clone();
                                     str_install::apply_summary_to_profile(
                                         &mut self.cfg,
                                         &summary,
@@ -217,8 +288,16 @@ impl App {
                                     self.save_cfg();
                                 }
                                 self.refresh_probe();
+                                if self.installed() && !self.ready() {
+                                    self.show_checks = true;
+                                    self.banner = Some(Banner::Info("Installation finished. Review the remaining checks before playing.".into()));
+                                }
                             }
-                            Err(e) => self.banner = Some(Banner::Error(e)),
+                            Err(e) => {
+                                self.refresh_probe();
+                                self.show_checks = true;
+                                self.banner = Some(Banner::Error(e));
+                            }
                         }
                     }
                 }
@@ -275,23 +354,52 @@ impl App {
                 if self.api_key.trim().is_empty() {
                     self.banner = Some(Banner::Error(
                         "Checking for updates needs a Nexus API key.\n\
-                         Use GET A KEY, then paste it in Advanced settings."
+                         Use GET A KEY, then paste it in Settings → Nexus Mods."
                             .into(),
                     ));
                     return Task::none();
                 }
+                let Some(dir) = self.game_dir.clone() else {
+                    self.banner = Some(Banner::Error(
+                        "Select the game folder before checking for updates.".into(),
+                    ));
+                    return Task::none();
+                };
                 self.checking = true;
                 let key = self.api_key.trim().to_string();
                 Task::perform(
                     async move {
+                        let target = crate::runtime::detect(&dir)?.client;
+                        let installed = config::InstallManifest::load(&dir);
                         let client = NexusClient::new(&key);
                         client.validate_key().await?;
-                        let latest = client
-                            .latest_main_file("skyrimspecialedition", config::NEXUS_STR)
-                            .await?;
-                        Ok(latest.map(|f| {
-                            if f.mod_version.is_empty() { f.version } else { f.mod_version }
-                        }))
+                        let mut messages = Vec::new();
+                        for (id, local) in [
+                            (config::NEXUS_STR, installed.str_file_id),
+                            (
+                                config::NEXUS_ADDRESS_LIBRARY,
+                                installed.address_library_file_id,
+                            ),
+                        ] {
+                            let files = client.mod_files("skyrimspecialedition", id).await?;
+                            let file = NexusClient::pick_file(&files, id, target)
+                                .ok_or_else(|| format!("No matching download for mod {id}."))?;
+                            let state = match local {
+                                Some(f) if f == file.file_id => "current",
+                                Some(_) => "different file available",
+                                None => "available on Nexus",
+                            };
+                            messages.push(format!(
+                                "{} v{} ({state})",
+                                file.name,
+                                if file.version.is_empty() {
+                                    &file.mod_version
+                                } else {
+                                    &file.version
+                                }
+                            ));
+                        }
+                        Ok(messages.join(" · "))
                     },
                     Message::UpdatesChecked,
                 )
@@ -322,43 +430,22 @@ impl App {
             }
 
             Message::RestartSteamForCompatTool => {
-                #[cfg(all(unix, not(target_os = "macos")))]
-                if let Some((steam_root, tool)) = self.pending_steam.clone() {
-                    self.pending_steam = None;
-                    self.push_log("Shutting Steam down to apply the compatibility tool…");
-                    return Task::perform(
-                        async move {
-                            tokio::task::spawn_blocking(move || {
-                                crate::proton::apply_with_steam_restart(
-                                    &steam_root,
-                                    crate::steam::SKYRIM_APPID,
-                                    &tool,
-                                )
-                            })
-                            .await
-                            .map_err(|e| e.to_string())?
-                        },
-                        Message::SteamCompatApplied,
-                    );
+                if self.busy() {
+                    return Task::none();
                 }
-                Task::none()
-            }
-            Message::SteamCompatApplied(result) => {
-                match result {
-                    Ok(changed) => {
-                        self.banner = Some(Banner::Info(if changed {
-                            "Compatibility tool applied — Steam restarted. You can launch Skyrim                              Together now."
-                                .into()
-                        } else {
-                            "Compatibility tool was already selected — Steam restarted.".into()
-                        }));
-                    }
-                    Err(e) => self.banner = Some(Banner::Error(e)),
-                }
-                Task::none()
+                let shortcut = self.pending_shortcut.clone();
+                let compat = self.pending_steam.clone();
+                self.phase = Phase::ApplyingSteam;
+                self.push_log("Applying Steam changes…");
+                pipe_task(move |tx| async move {
+                    let rep = str_install::Reporter::new(tx);
+                    let result = crate::steam_entry::apply_pending(shortcut, compat, &rep).await;
+                    rep.done(result.map(|_| Default::default())).await;
+                })
             }
             Message::DismissSteamRestart => {
                 self.pending_steam = None;
+                self.pending_shortcut = None;
                 Task::none()
             }
 
@@ -367,35 +454,14 @@ impl App {
                 Task::none()
             }
             Message::CopyText(text) => {
-                self.push_log(format!("Copied to clipboard: {text}"));
+                self.push_log("Copied to clipboard.");
                 iced::clipboard::write::<Message>(text)
             }
 
             Message::UpdatesChecked(result) => {
                 self.checking = false;
                 match result {
-                    Ok(Some(latest)) => {
-                        let installed = self
-                            .cfg
-                            .active()
-                            .installed_str_version
-                            .clone()
-                            .unwrap_or_default();
-                        if installed.is_empty() || installed != latest {
-                            self.banner = Some(Banner::Info(format!(
-                                "Update available: Skyrim Together Reborn {latest} \
-                                 (installed: {}). Press Install to update.",
-                                if installed.is_empty() { "none" } else { installed.as_str() }
-                            )));
-                        } else {
-                            self.banner = Some(Banner::Info(format!(
-                                "You are on the latest Skyrim Together Reborn ({latest})."
-                            )));
-                        }
-                    }
-                    Ok(None) => {
-                        self.banner = Some(Banner::Info("No main file found on Nexus.".into()));
-                    }
+                    Ok(info) => self.banner = Some(Banner::Info(info)),
                     Err(e) => {
                         tracing::warn!("Nexus update check failed: {e}");
                         self.banner = Some(Banner::Error(format!("Update check failed:\n{e}")))
@@ -441,8 +507,10 @@ impl App {
                         "⚠ {name} crashes Skyrim Together 1.8 (Wine 11) — pick a GE-Proton10 build instead."
                     ));
                 }
+                self.pending_steam = None;
                 self.proton_selected = Some(name.clone());
                 self.cfg.active_mut().proton_tool = Some(name);
+                self.refresh_checks();
                 self.save_cfg();
                 Task::none()
             }
@@ -532,18 +600,14 @@ impl App {
             }
             Message::ToggleChecks => {
                 self.show_checks = !self.show_checks;
+                if self.show_checks {
+                    self.refresh_probe();
+                }
                 Task::none()
             }
             Message::ProfilePicked(idx) => {
                 self.cfg.active_profile = idx.min(self.cfg.profiles.len().saturating_sub(1));
-                let active = self.cfg.active().clone();
-                self.game_dir = active.game_dir.clone();
-                self.game_path_input = active
-                    .game_dir
-                    .clone()
-                    .map(|d| d.display().to_string())
-                    .unwrap_or_default();
-                self.refresh_probe();
+                self.load_profile();
                 self.save_cfg();
                 Task::none()
             }
@@ -554,6 +618,7 @@ impl App {
                     ..Default::default()
                 });
                 self.cfg.active_profile = self.cfg.profiles.len() - 1;
+                self.load_profile();
                 self.save_cfg();
                 Task::none()
             }
@@ -562,9 +627,7 @@ impl App {
                     let idx = self.cfg.active_profile.min(self.cfg.profiles.len() - 1);
                     self.cfg.profiles.remove(idx);
                     self.cfg.active_profile = idx.min(self.cfg.profiles.len() - 1);
-                    let active = self.cfg.active().clone();
-                    self.game_dir = active.game_dir.clone();
-                    self.refresh_probe();
+                    self.load_profile();
                     self.save_cfg();
                 }
                 Task::none()
@@ -573,7 +636,7 @@ impl App {
             Message::ServerGet => match self.dirs.clone() {
                 Some(dirs) => {
                     let key = self.api_key.trim().to_string();
-                    let offline = self.offline[2].clone();
+                    let offline = self.offline[2].clone().or_else(|| self.offline[0].clone());
                     self.phase = Phase::GettingServer;
                     self.push_log("── Downloading the dedicated server ──");
                     pipe_task(move |tx| async move {

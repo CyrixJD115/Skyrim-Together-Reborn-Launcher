@@ -25,6 +25,8 @@ mod config;
 mod download;
 #[path = "str-headless/mod.rs"]
 mod headless;
+#[path = "str-game/input.rs"]
+mod input;
 #[path = "str-launch/mod.rs"]
 mod launch;
 #[path = "str-log/mod.rs"]
@@ -45,6 +47,8 @@ mod plugins;
 mod proton;
 #[path = "str-release/mod.rs"]
 mod release;
+#[path = "str-game/runtime.rs"]
+mod runtime;
 #[path = "str-server/mod.rs"]
 mod server;
 #[path = "str-entry/sgdb.rs"]
@@ -93,6 +97,13 @@ const WINDOW_MAX: iced::Size = iced::Size::new(1020.0, 820.0);
 const WINDOW_MIN: iced::Size = iced::Size::new(880.0, 640.0);
 
 fn main() -> iced::Result {
+    if std::env::args_os()
+        .nth(1)
+        .is_some_and(|arg| arg == "--version" || arg == "-V")
+    {
+        println!("{} v{}", paths::APP_NAME, paths::BUILD_VERSION);
+        return Ok(());
+    }
     // File log + panic hook come up before anything else; failure is silent
     // (the app still runs, the activity pane still works).
     let _ = logging::init();

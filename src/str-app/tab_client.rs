@@ -23,10 +23,19 @@ pub fn client_tab(app: &App) -> Element<'_, Message> {
         status = status.push(progress_block(app));
     } else if app.game_dir.is_none() {
         status = status.push(muted(
-            "Auto-detection is Steam-only. Using GOG, Epic or Heroic? Set the game folder under Settings.",
+            "Choose a supported Steam installation or GOG on Windows. Epic, Game Pass and VR are incompatible.",
         ));
     }
 
+    if !app.busy() && app.game_dir.is_some() {
+        if let Some(issue) = app.checks.iter().find(|check| !check.ok) {
+            status = status.push(muted(&issue.detail));
+        } else if installed {
+            status = status.push(muted(
+                "Finish Helgen before connecting. Press F2 or Right Ctrl to open multiplayer.",
+            ));
+        }
+    }
     status = status.push(ornament());
 
     let mut actions = row![].spacing(10);
@@ -46,7 +55,7 @@ pub fn client_tab(app: &App) -> Element<'_, Message> {
         );
     }
     actions = actions.push(
-        secondary_btn("LAUNCH VANILLA", Message::LaunchVanilla)
+        secondary_btn("LAUNCH SKYRIM", Message::LaunchVanilla)
             .on_press_maybe((can && app.game_dir.is_some()).then_some(Message::LaunchVanilla)),
     );
     if installed {
@@ -60,10 +69,43 @@ pub fn client_tab(app: &App) -> Element<'_, Message> {
     if let Some(preflight) = preflight_card(app) {
         page = page.push(preflight);
     }
+    if app.game_dir.is_some() {
+        page = page.push(input_card(app));
+    }
     if let Some(log) = activity_log(app) {
         page = page.push(log);
     }
     page.into()
+}
+
+fn input_card(app: &App) -> Element<'_, Message> {
+    use crate::input::Action;
+    let mut controls = row![].spacing(8);
+    for (label, action) in [
+        ("KEYBOARD + MOUSE", Action::Keyboard),
+        ("CONTROLLER", Action::Controller),
+        ("RESTORE INPUT", Action::Restore),
+    ] {
+        if action == Action::Restore && !app.input_backup {
+            continue;
+        }
+        let msg = Message::InputMode(action);
+        controls = controls
+            .push(secondary_btn(label, msg.clone()).on_press_maybe((!app.busy()).then_some(msg)));
+    }
+    let status = app
+        .checks
+        .iter()
+        .find(|c| c.label == "Input")
+        .map(|c| c.detail.as_str())
+        .unwrap_or_default();
+    card(column![
+        section_title("Mouse, keyboard & controller"),
+        muted(status),
+        controls.wrap(),
+        muted("Close Skyrim before switching. The first change backs up SkyrimPrefs.ini. Keyboard mode disables gamepad input, including Steam Deck controls."),
+        muted("Lost control during a quest? Close the overlay with F2 or Right Ctrl. In STR 1.8.4, try F3 → Restore player controls. Proton can intercept F3."),
+    ])
 }
 
 /// The launch-readiness checklist as a collapsible section: collapsed it is
@@ -142,13 +184,17 @@ fn preflight_card(app: &App) -> Option<Element<'_, Message>> {
             muted("Everything checks out — press LAUNCH TOGETHER (or start it from Steam).")
         } else {
             muted(format!(
-                "{failing} item(s) need attention — Install fixes all of them automatically."
+                "{failing} checks need attention. Follow the instructions above and refresh."
             ))
         };
 
         col = col.push(rows);
         col = col.push(ornament());
         col = col.push(footnote);
+        col = col.push(
+            secondary_btn("REFRESH CHECKS", Message::RefreshChecks)
+                .on_press_maybe((!app.busy()).then_some(Message::RefreshChecks)),
+        );
     }
 
     Some(card(col))

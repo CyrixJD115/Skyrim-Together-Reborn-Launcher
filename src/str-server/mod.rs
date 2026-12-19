@@ -28,6 +28,29 @@ async fn resolve_archive(
             .await;
         return Ok(p);
     }
+    // The cached Nexus client already includes the server. Avoid a
+    // second download and keep the server version aligned with that client.
+    if nexus_key.is_empty() {
+        if let Some(id) = crate::manifest::embedded()
+            .str
+            .versions
+            .values()
+            .next_back()
+            .and_then(|v| v.nexus_file_id)
+        {
+            let cached = crate::download::cache_path(
+                &dirs.downloads,
+                NEXUS_STR,
+                id,
+                "Skyrim Together Reborn",
+            );
+            if cached.is_file() {
+                rep.log("Using the cached Skyrim Together client ZIP for the server.")
+                    .await;
+                return Ok(cached);
+            }
+        }
+    }
     rep.log("Server source: trying Nexus Mods…").await;
     match fetch_from_nexus(nexus_key, dirs, progress).await {
         Ok(path) => {
@@ -55,9 +78,10 @@ async fn fetch_from_nexus(
     let files = client.mod_files("skyrimspecialedition", NEXUS_STR).await?;
     let server_file = files
         .iter()
-        .filter(|f| f.name.to_lowercase().contains("server"))
+        .filter(|f| matches!(f.category_id, 1 | 3) && f.name.to_lowercase().contains("server"))
         .max_by_key(|f| (f.uploaded_time, f.file_id))
-        .ok_or("no server file on the Skyrim Together Reborn Nexus page")?
+        .or_else(|| NexusClient::pick_file(&files, NEXUS_STR, crate::runtime::Client::Main))
+        .ok_or("no server or client file on the Skyrim Together Reborn Nexus page")?
         .clone();
     let dest = crate::download::cache_path(
         &dirs.downloads,
@@ -65,7 +89,7 @@ async fn fetch_from_nexus(
         server_file.file_id,
         &server_file.name,
     );
-    if !crate::download::cache_is_complete(&dest, server_file.size) {
+    if !crate::download::cache_is_complete(&dest, server_file.size_in_bytes.unwrap_or_default()) {
         let url = client
             .download_link("skyrimspecialedition", NEXUS_STR, server_file.file_id)
             .await?;
@@ -125,31 +149,37 @@ pub async fn ensure_server(
     let archive_path =
         resolve_archive(nexus_key, offline_archive, dirs, rep, progress).await?;
 
-    let staging = dirs.staging.join("server");
-    let _ = std::fs::remove_dir_all(&staging);
-    std::fs::create_dir_all(&staging).map_err(|e| e.to_string())?;
-    crate::archive::extract_zip(&archive_path, &staging, progress)?;
-    let root = crate::archive::descend_wrappers(&staging, &[]);
-    if crate::launch::find_server_exe(&root).is_none() {
-        return Err(format!(
-            "{} does not contain SkyrimTogetherServer.exe — this does not look like the server archive.",
-            archive_path.display()
-        ));
-    }
-    // Replace the previous server install.
-    let _ = std::fs::remove_dir_all(&server_dir);
-    std::fs::create_dir_all(
-        server_dir
-            .parent()
-            .ok_or("invalid server directory")?,
-    )
-    .map_err(|e| e.to_string())?;
-    std::fs::rename(&root, &server_dir).map_err(|e| {
+    std::fs::create_dir_all(&dirs.data).map_err(|e| e.to_string())?;
+    let staging = tempfile::tempdir_in(&dirs.data).map_err(|e| e.to_string())?;
+    let extracted = staging.path().join("new");
+    crate::archive::extract_zip(&archive_path, &extracted, progress)?;
+    let exe = crate::launch::find_server_exe(&extracted).ok_or_else(|| {
         format!(
-            "could not move the server into place ({e}); is {} on another drive?",
-            root.display()
-        )
+        "{} does not contain SkyrimTogetherServer.exe. Choose the STR client ZIP or a server ZIP.",
+        archive_path.display()
+    )
     })?;
+    let root = exe.parent().ok_or("Missing server folder")?;
+    if let Some(existing) = find_stserver_ini(&server_dir) {
+        let dest = find_stserver_ini(root).unwrap_or_else(|| root.join("config/STServer.ini"));
+        std::fs::create_dir_all(dest.parent().unwrap()).map_err(|e| e.to_string())?;
+        std::fs::copy(existing, dest).map_err(|e| format!("Preserve STServer.ini: {e}"))?;
+    }
+    // Retain one prior server folder for custom files, logs and recovery.
+    let previous = dirs.data.join("server-previous");
+    if server_dir.exists() {
+        if previous.exists() {
+            std::fs::rename(&previous, staging.path().join("older")).map_err(|e| e.to_string())?;
+        }
+        std::fs::rename(&server_dir, &previous)
+            .map_err(|e| format!("Close the server before updating: {e}"))?;
+    }
+    if let Err(e) = std::fs::rename(root, &server_dir) {
+        if previous.exists() {
+            let _ = std::fs::rename(&previous, &server_dir);
+        }
+        return Err(format!("Could not move the server into place: {e}"));
+    }
     Ok(server_dir)
 }
 
@@ -426,7 +456,18 @@ mod tests {
 
         let (tx, mut rx) = tokio::sync::mpsc::channel(64);
         let rep = Reporter::new(tx);
-        let dir = ensure_server("", Some(zip_path), &dirs, &rep).await.unwrap();
+        let dir = ensure_server("", Some(zip_path.clone()), &dirs, &rep)
+            .await
+            .unwrap();
+        let ini = find_stserver_ini(&dir).unwrap();
+        write_setting(&ini, "uPort", "10579").unwrap();
+        ensure_server("", Some(zip_path), &dirs, &rep)
+            .await
+            .unwrap();
+        assert_eq!(
+            read_settings(&dir).unwrap().1.port.as_deref(),
+            Some("10579")
+        );
 
         assert!(crate::launch::find_server_exe(&dir).is_some());
         assert!(read_settings(&dir).is_some());

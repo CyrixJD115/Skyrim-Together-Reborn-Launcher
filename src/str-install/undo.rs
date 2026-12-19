@@ -14,9 +14,11 @@ pub(super) async fn undo_inner(params: &Params, rep: &Reporter) -> Result<(), St
 
     // Remove shortcuts first so nothing dangles.
     #[cfg(target_os = "windows")]
-    crate::platform::native::remove_shortcuts(&game_dir);
+    if !cfg!(test) {
+        crate::platform::native::remove_shortcuts(&game_dir);
+    }
     #[cfg(all(unix, not(target_os = "macos")))]
-    {
+    if !cfg!(test) && std::env::var_os("STR_LAUNCHER_TEST_MODE").is_none() {
         use crate::platform::linux as plat;
         let _ = std::fs::remove_file(plat::desktop_entry_dir().join("str-launcher-skyrim-together.desktop"));
         for desk in plat::desktop_dirs() {
@@ -25,7 +27,7 @@ pub(super) async fn undo_inner(params: &Params, rep: &Reporter) -> Result<(), St
     }
 
     let manifest = InstallManifest::load(&game_dir);
-    files::remove_manifest_files(&game_dir, &manifest, rep).await;
+    files::remove_manifest_files(&game_dir, &manifest, rep).await?;
 
     // Restore the original launcher and drop the Steam game entry.
     #[cfg(all(unix, not(target_os = "macos")))]
@@ -33,9 +35,10 @@ pub(super) async fn undo_inner(params: &Params, rep: &Reporter) -> Result<(), St
         linux_setup::restore_launcher(&game_dir, rep).await;
         let plan = crate::steam_entry::plan_for(
             &game_dir,
+            params.steam_root.clone(),
             Some(params.dirs.scripts.join("launch-skyrim-together.sh")),
         );
-        crate::steam_entry::remove(Some(&plan), rep).await;
+        crate::steam_entry::remove(&plan, rep).await;
     }
     #[cfg(not(all(unix, not(target_os = "macos"))))]
     {
@@ -47,14 +50,16 @@ pub(super) async fn undo_inner(params: &Params, rep: &Reporter) -> Result<(), St
         // Windows also had a Steam library entry + registry keys.
         #[cfg(target_os = "windows")]
         {
-            let plan = crate::steam_entry::plan_for(&game_dir, None);
-            crate::steam_entry::remove(Some(&plan), rep).await;
-            for key in &manifest.registry_keys {
-                let _ = key; // recorded for auditing; the one STR key is fixed
-            }
-            match crate::platform::native::remove_str_registry() {
-                Ok(()) => rep.log("STR registry keys removed.").await,
-                Err(e) => rep.log(format!("registry cleanup failed: {e}")).await,
+            let plan = crate::steam_entry::plan_for(&game_dir, params.steam_root.clone(), None);
+            crate::steam_entry::remove(&plan, rep).await;
+            if !cfg!(test)
+                && !manifest.registry_keys.is_empty()
+                && crate::platform::native::registry_matches(&game_dir)
+            {
+                match crate::platform::native::remove_str_registry() {
+                    Ok(()) => rep.log("STR registry keys removed.").await,
+                    Err(e) => rep.log(format!("registry cleanup failed: {e}")).await,
+                }
             }
         }
     }
@@ -77,7 +82,11 @@ pub(super) async fn undo_inner(params: &Params, rep: &Reporter) -> Result<(), St
             if let Ok(text) = std::fs::read_to_string(&plugins_txt) {
                 let cleaned: Vec<&str> = text
                     .lines()
-                    .filter(|l| !l.trim_start_matches('*').trim().to_lowercase().starts_with("skyrimtogether"))
+                    .filter(|l| {
+                        !crate::plugins::STR_PLUGINS.iter().any(|p| {
+                            p.eq_ignore_ascii_case(l.trim().trim_start_matches('*').trim())
+                        })
+                    })
                     .collect();
                 let _ = std::fs::write(&plugins_txt, format!("{}\n", cleaned.join("\n")));
             }

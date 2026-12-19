@@ -48,51 +48,47 @@ pub fn is_steam_running() -> bool {
     false
 }
 
-/// Is a Flatpak Steam installation present?
-pub fn flatpak_steam_present() -> bool {
-    std::env::var("HOME")
-        .ok()
-        .map(|home| {
-            PathBuf::from(home)
-                .join(".var/app/com.valvesoftware.Steam/.local/share/Steam/steamapps")
-                .is_dir()
-        })
-        .unwrap_or(false)
+pub fn flatpak_root(root: &Path) -> bool {
+    root.components()
+        .any(|part| part.as_os_str() == "com.valvesoftware.Steam")
 }
 
-/// Is the native `steam` command available (native install on PATH)?
-fn native_steam_command_available() -> bool {
-    std::env::var("PATH")
-        .ok()
-        .map(|paths| {
-            paths.split(':').any(|dir| {
-                !dir.is_empty() && PathBuf::from(dir).join("steam").is_file()
-            })
-        })
-        .unwrap_or(false)
-}
-
-/// Ask Steam to shut down cleanly, using the right client (native command or
-/// Flatpak) for the install that actually exists.
-pub fn shutdown_steam() {
-    if !native_steam_command_available() && flatpak_steam_present() {
-        let _ = Command::new("flatpak")
-            .args(["run", "--command=steam", "com.valvesoftware.Steam", "-shutdown"])
-            .spawn();
+/// Use the owner of the selected library, even if both clients are installed.
+pub fn steam_command(root: Option<&Path>) -> Command {
+    let default = root
+        .is_none()
+        .then(|| steam_roots().into_iter().next())
+        .flatten();
+    let root = root.or(default.as_deref());
+    if root.is_some_and(flatpak_root) {
+        let mut command = Command::new("flatpak");
+        command.args(["run", "com.valvesoftware.Steam"]);
+        command
     } else {
-        let _ = Command::new("steam").arg("-shutdown").spawn();
+        Command::new(
+            root.map(|r| r.join("steam"))
+                .filter(|p| p.is_file())
+                .unwrap_or_else(|| "steam".into()),
+        )
     }
 }
 
-/// Start Steam again (native command or Flatpak).
-pub fn launch_steam() {
-    if !native_steam_command_available() && flatpak_steam_present() {
-        let _ = Command::new("flatpak")
-            .args(["run", "com.valvesoftware.Steam"])
-            .spawn();
-    } else {
-        let _ = Command::new("steam").spawn();
-    }
+pub fn shutdown_steam(root: Option<&Path>) {
+    let _ = steam_command(root).arg("-shutdown").spawn();
+}
+
+pub fn launch_steam(root: Option<&Path>) {
+    let _ = steam_command(root).spawn();
+}
+
+pub fn launcher_replaced(dir: &Path) -> bool {
+    let launcher = dir.join("SkyrimSELauncher.exe");
+    launcher.is_symlink()
+        && launcher.canonicalize().is_ok_and(|target| {
+            dir.join("SkyrimTogether.exe")
+                .canonicalize()
+                .is_ok_and(|exe| target == exe)
+        })
 }
 
 pub fn desktop_entry_dir() -> PathBuf {
@@ -137,46 +133,102 @@ pub fn write_desktop_entry(
     Ok(())
 }
 
-/// Spawn a script/program detached from our process so it survives us.
-pub fn spawn_detached(program: &Path, args: &[&str], cwd: &Path) -> PlatformResult<()> {
-    use std::os::unix::process::CommandExt;
-    Command::new(program)
-        .args(args)
-        .current_dir(cwd)
-        .process_group(0)
-        .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .spawn()
-        .map(|_| ())
-        .map_err(|e| format!("failed to launch {}: {e}", program.display()))
+const STR_KEY: &str = r"[Software\\TiltedPhoques\\TiltedEvolution\\Skyrim Special Edition]";
+
+fn registry_values(dir: &Path) -> [String; 2] {
+    let path = format!(
+        "Z:{}",
+        dir.to_string_lossy()
+            .replace('/', "\\\\")
+            .replace('"', "\\\"")
+    );
+    [
+        format!("\"TitleExe\"=\"{path}\\\\SkyrimSE.exe\""),
+        format!("\"TitlePath\"=\"{path}\""),
+    ]
 }
 
-/// Append a section to a Wine registry file (`user.reg`), skipping when the
-/// exact values are already present.
-pub fn append_user_reg_if_missing(user_reg: &Path, section: &str, values: &[String]) -> PlatformResult<bool> {
-    let existing = std::fs::read_to_string(user_reg)
+fn matches_registration(text: &str, dir: &Path) -> bool {
+    let values = registry_values(dir);
+    let mut section = false;
+    let mut matched = [false; 2];
+    for line in text.lines() {
+        if line.starts_with('[') {
+            section = line.starts_with(STR_KEY);
+        }
+        if section {
+            for (i, value) in values.iter().enumerate() {
+                if line.starts_with(value.split_once('=').unwrap().0) {
+                    matched[i] = line == value;
+                }
+            }
+        }
+    }
+    matched == [true, true]
+}
+
+pub fn registry_matches(user_reg: &Path, dir: &Path) -> bool {
+    std::fs::read_to_string(user_reg).is_ok_and(|text| matches_registration(&text, dir))
+}
+
+pub fn register_game(user_reg: &Path, dir: &Path) -> PlatformResult<bool> {
+    let text = std::fs::read_to_string(user_reg)
         .map_err(|e| format!("read {}: {e}", user_reg.display()))?;
-    if values.iter().all(|v| existing.contains(v)) {
+    if matches_registration(&text, dir) {
         return Ok(false);
     }
-    let mut out = existing;
-    if !out.ends_with('\n') {
+    let mut out = String::new();
+    let mut section = false;
+    for line in text.lines() {
+        if line.starts_with('[') {
+            section = line.starts_with(STR_KEY);
+        }
+        if section && (line.starts_with("\"TitleExe\"=") || line.starts_with("\"TitlePath\"=")) {
+            continue;
+        }
+        out.push_str(line);
         out.push('\n');
     }
-    out.push_str(section);
-    out.push('\n');
-    for v in values {
-        out.push_str(v);
-        out.push('\n');
-    }
-    std::fs::write(user_reg, out).map_err(|e| format!("write {}: {e}", user_reg.display()))?;
+    let values = registry_values(dir);
+    out.push_str(&format!(
+        "\n{STR_KEY} {}\n{}\n{}\n",
+        crate::paths::unix_now(),
+        values[0],
+        values[1]
+    ));
+    crate::paths::atomic_write(user_reg, out.as_bytes())?;
     Ok(true)
 }
 
-/// Convert a Linux path to its Wine `Z:` drive form, with VDF-style escaping
-/// used inside registry string values (`\\` per separator).
-pub fn wine_z_path(path: &Path) -> String {
-    let p = path.to_string_lossy();
-    format!("Z:{}", p.replace('/', "\\\\"))
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn checks_both_values_in_right_section_and_repairs_stale_paths() {
+        let root = tempfile::tempdir().unwrap();
+        let reg = root.path().join("user.reg");
+        let old = Path::new("/old");
+        let new = Path::new("/new");
+        std::fs::write(
+            &reg,
+            format!("[Other]\n{}\n", registry_values(new).join("\n")),
+        )
+        .unwrap();
+        assert!(!registry_matches(&reg, new));
+        assert!(register_game(&reg, old).unwrap());
+        assert!(register_game(&reg, new).unwrap());
+        assert!(!register_game(&reg, new).unwrap());
+        assert!(registry_matches(&reg, new));
+        assert!(!registry_matches(&reg, old));
+    }
+
+    #[test]
+    fn chooses_matching_steam_client() {
+        let root = Path::new("/home/deck/.var/app/com.valvesoftware.Steam/data/Steam");
+        assert_eq!(steam_command(Some(root)).get_program(), "flatpak");
+        assert_eq!(
+            steam_command(Some(Path::new("/nonexistent"))).get_program(),
+            "steam"
+        );
+    }
 }

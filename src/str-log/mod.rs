@@ -54,7 +54,7 @@ pub fn init() -> Option<PathBuf> {
     install_panic_hook(path.clone());
     tracing::info!(
         "STR Launcher v{} starting (log: {})",
-        crate::paths::APP_VERSION,
+        crate::paths::BUILD_VERSION,
         path.display()
     );
     Some(path)
@@ -140,7 +140,7 @@ fn install_panic_hook(path: PathBuf) {
             &path,
             &format!(
                 "PANIC at {location}: {payload}\n  launcher v{} ({} {})",
-                crate::paths::APP_VERSION,
+                crate::paths::BUILD_VERSION,
                 std::env::consts::OS,
                 std::env::consts::ARCH
             ),

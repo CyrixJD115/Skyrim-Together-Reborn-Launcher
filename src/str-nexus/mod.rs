@@ -9,12 +9,15 @@
 
 use serde::Deserialize;
 
+use crate::config::{NEXUS_ADDRESS_LIBRARY, NEXUS_STR};
 use crate::download;
 use crate::paths::APP_NAME;
+use crate::runtime::Client;
 
 pub const API_BASE: &str = "https://api.nexusmods.com/v1";
 /// Nexus file categories.
 const CATEGORY_MAIN: i64 = 1;
+const CATEGORY_OPTIONAL: i64 = 3;
 
 #[derive(Debug, Clone, Deserialize)]
 pub struct ModFile {
@@ -26,7 +29,7 @@ pub struct ModFile {
     #[serde(rename = "category_id")]
     pub category_id: i64,
     #[serde(default)]
-    pub size: u64,
+    pub size_in_bytes: Option<u64>,
     /// Unix seconds. Nexus has returned both integers and ISO-8601 text for
     /// this field in the wild, so parse either form.
     #[serde(
@@ -85,11 +88,9 @@ impl NexusClient {
     /// List files of a mod (`domain` is e.g. `skyrimspecialedition`).
     pub async fn mod_files(&self, domain: &str, mod_id: u64) -> Result<Vec<ModFile>, String> {
         if self.key.is_empty() {
-            return Err(
-                "Nexus API key required for automatic downloads.\n\
-                 Use GET A KEY, paste it in Advanced settings, or use Offline mode."
-                    .into(),
-            );
+            return Err("Nexus API key required for automatic downloads.\n\
+                 Use GET A KEY, paste it in Settings, or use Offline mode."
+                .into());
         }
         let value = self
             .api_get(&format!("/games/{domain}/mods/{mod_id}/files.json"))
@@ -99,11 +100,37 @@ impl NexusClient {
         Ok(parsed.files)
     }
 
-    /// Pick the newest *main* file (what users should install).
-    pub fn pick_main(files: &[ModFile]) -> Option<&ModFile> {
+    /// Never silently fall back to the other runtime's client or a server.
+    pub fn pick_file(files: &[ModFile], mod_id: u64, target: Client) -> Option<&ModFile> {
         files
             .iter()
-            .filter(|f| f.category_id == CATEGORY_MAIN)
+            .filter(|f| {
+                let name = f.name.to_ascii_lowercase();
+                match mod_id {
+                    NEXUS_STR => {
+                        let legacy = name.contains("1.6.1170") || name.contains("1.6.1179");
+                        name.contains("skyrim together reborn")
+                            && !name.contains("server")
+                            && match target {
+                                Client::Legacy => {
+                                    legacy
+                                        && matches!(
+                                            f.category_id,
+                                            CATEGORY_OPTIONAL | CATEGORY_MAIN
+                                        )
+                                }
+                                Client::Main => !legacy && f.category_id == CATEGORY_MAIN,
+                            }
+                    }
+                    NEXUS_ADDRESS_LIBRARY => {
+                        f.category_id == CATEGORY_MAIN
+                            && name.replace('-', " ").contains("all in one")
+                            && !name.contains("1.5.")
+                            && !name.contains(" vr")
+                    }
+                    _ => false,
+                }
+            })
             .max_by_key(|f| (f.uploaded_time, f.file_id))
     }
 
@@ -123,36 +150,48 @@ impl NexusClient {
         Ok(urls.to_string())
     }
 
-    /// Download the latest main file of a mod into `dest`, with progress.
-    pub async fn download_main_file(
+    /// Download a compatible client or Address Library, with progress.
+    pub async fn download_file(
         &self,
         domain: &str,
         mod_id: u64,
+        target: Client,
         dest_dir: &std::path::Path,
         progress: &mut download::ProgressFn<'_>,
     ) -> Result<(std::path::PathBuf, ModFile), String> {
         let files = self.mod_files(domain, mod_id).await?;
-        let main = Self::pick_main(&files)
-            .ok_or_else(|| format!("mod {mod_id} has no main file available"))?
+        let main = Self::pick_file(&files, mod_id, target)
+            .ok_or_else(|| {
+                format!(
+                    "No compatible file for mod {mod_id}. Choose {} in Settings → Offline mode.",
+                    if mod_id == NEXUS_STR {
+                        target.instructions()
+                    } else {
+                        "Address Library All in One"
+                    }
+                )
+            })?
             .clone();
         let dest = download::cache_path(dest_dir, mod_id, main.file_id, &main.name);
         // Reuse the cache when the file is already complete.
-        if download::cache_is_complete(&dest, main.size) {
-            progress(main.size, main.size);
+        // The legacy "size" field is in KiB. Only trust a byte count.
+        let size = main.size_in_bytes.unwrap_or_default();
+        if download::cache_is_complete(&dest, size) {
+            progress(size, size);
             return Ok((dest, main));
         }
-        let url = self.download_link(domain, mod_id, main.file_id).await?;
+        let url = self.download_link(domain, mod_id, main.file_id).await
+            .map_err(|e| format!("{e}\nIf Nexus restricts direct downloads, use Settings → Offline mode and select the manual ZIP."))?;
         download::download(&url, &dest, progress, 4)
             .await
             .map_err(|e| e.to_string())?;
+        if size > 0 && !download::cache_is_complete(&dest, size) {
+            return Err(format!(
+                "Incomplete download of {}. Retry Install.",
+                main.name
+            ));
+        }
         Ok((dest, main))
-    }
-
-    /// Check for updates: returns the latest main file if it is newer than
-    /// `installed_file_id`.
-    pub async fn latest_main_file(&self, domain: &str, mod_id: u64) -> Result<Option<ModFile>, String> {
-        let files = self.mod_files(domain, mod_id).await?;
-        Ok(Self::pick_main(&files).cloned())
     }
 }
 
@@ -262,6 +301,34 @@ fn days_from_civil(year: i64, month: u32, day: u32) -> i64 {
 mod tests {
     use super::parse_iso8601;
     use super::ModFile;
+
+    #[test]
+    fn picks_only_compatible_live_files() {
+        use super::*;
+        let files: Vec<ModFile> = serde_json::from_str(r#"[
+          {"file_id":1,"name":"Skyrim Together Reborn","category_id":1,"size":25,"size_in_bytes":25589},
+          {"file_id":2,"name":"Skyrim Together Reborn for 1.6.1170","category_id":3},
+          {"file_id":3,"name":"Skyrim Together Reborn for 1.6.1170","category_id":4},
+          {"file_id":4,"name":"Skyrim Together Reborn Server","category_id":1},
+          {"file_id":5,"name":"Address Library All in One (1.7.104.0) v13","category_id":1},
+          {"file_id":6,"name":"All in one (1.5.x)","category_id":1}
+        ]"#).unwrap();
+        let main = NexusClient::pick_file(&files, NEXUS_STR, Client::Main).unwrap();
+        assert_eq!((main.file_id, main.size_in_bytes), (1, Some(25589)));
+        assert_eq!(
+            NexusClient::pick_file(&files, NEXUS_STR, Client::Legacy)
+                .unwrap()
+                .file_id,
+            2
+        );
+        assert!(NexusClient::pick_file(&files[..1], NEXUS_STR, Client::Legacy).is_none());
+        assert_eq!(
+            NexusClient::pick_file(&files, NEXUS_ADDRESS_LIBRARY, Client::Main)
+                .unwrap()
+                .file_id,
+            5
+        );
+    }
 
     #[test]
     fn parses_unix_seconds() {

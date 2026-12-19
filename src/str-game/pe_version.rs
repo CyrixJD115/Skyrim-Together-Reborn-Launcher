@@ -39,6 +39,32 @@ pub fn file_version(path: &std::path::Path) -> Option<Version> {
     pe_version_from_bytes(&data)
 }
 
+/// STR 1.8.4 has a zero numeric file version, but its UTF-16 ProductVersion
+/// resource contains the release tag ("master@v1.8.4").
+pub fn str_version(path: &std::path::Path) -> Option<String> {
+    let data = std::fs::read(path).ok()?;
+    let version = pe_version_from_bytes(&data)?;
+    if version.major > 0 {
+        return Some(version.to_string());
+    }
+    let key: Vec<_> = "ProductVersion\0"
+        .encode_utf16()
+        .flat_map(u16::to_le_bytes)
+        .collect();
+    let offset = data.windows(key.len()).rposition(|w| w == key)? + key.len();
+    let value = data
+        .get((offset + 3) & !3..)?
+        .chunks_exact(2)
+        .take(96)
+        .map(|v| u16::from_le_bytes([v[0], v[1]]))
+        .take_while(|&c| c != 0)
+        .collect::<Vec<_>>();
+    let text = String::from_utf16(&value).ok()?;
+    let tag = text.rsplit('@').next()?.trim_start_matches('v');
+    (tag.split('.').count() == 3 && tag.split('.').all(|n| n.parse::<u16>().is_ok()))
+        .then(|| tag.to_string())
+}
+
 pub fn pe_version_from_bytes(data: &[u8]) -> Option<Version> {
     let r = Reader { data };
     // DOS header
@@ -78,8 +104,8 @@ pub fn pe_version_from_bytes(data: &[u8]) -> Option<Version> {
             let virt_addr = r.u32(s + 12)?;
             let raw_size = r.u32(s + 16)?;
             let raw_ptr = r.u32(s + 20)?;
-            if rva >= virt_addr && rva < virt_addr + virt_size.max(raw_size).max(1) {
-                return Some((rva - virt_addr + raw_ptr) as usize);
+            if rva >= virt_addr && rva - virt_addr < virt_size.max(raw_size).max(1) {
+                return Some((rva - virt_addr) as usize + raw_ptr as usize);
             }
         }
         None
@@ -110,7 +136,7 @@ pub fn pe_version_from_bytes(data: &[u8]) -> Option<Version> {
     let _w_type = r.u16(p + 4)?;
     // Skip key ("VS_VERSION_INFO", UTF-16LE, NUL-terminated), then align to 4.
     p += 6;
-    while r.u16(p).unwrap_or(1) != 0 {
+    while r.u16(p)? != 0 {
         p += 2;
     }
     p += 2;
@@ -138,7 +164,7 @@ fn dir_entry(r: &Reader, dir_off: usize, res_root: usize, id: u16) -> Option<usi
     let num_named = r.u16(dir_off + 12)? as usize;
     let num_id = r.u16(dir_off + 14)? as usize;
     for i in 0..(num_named + num_id) {
-        let e = dir_off + 16 + i * 16;
+        let e = dir_off + 16 + i * 8;
         let name_or_id = r.u32(e)?;
         let offset = r.u32(e + 4)?;
         if name_or_id & 0x8000_0000 == 0 && (name_or_id as u16) == id {
@@ -149,7 +175,7 @@ fn dir_entry(r: &Reader, dir_off: usize, res_root: usize, id: u16) -> Option<usi
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     #[test]
@@ -161,8 +187,7 @@ mod tests {
     /// Build a minimal PE32+ image with a real VS_VERSIONINFO resource tree
     /// (root -> RT_VERSION -> id 1 -> language leaf), exercising the
     /// root-relative offset rules against the SkyrimSE.exe layout.
-    #[test]
-    fn parses_synthetic_pe_version() {
+    pub(crate) fn synthetic_game() -> Vec<u8> {
         let mut pe = vec![0u8; 0x800];
         // DOS header
         pe[0..2].copy_from_slice(b"MZ");
@@ -216,6 +241,17 @@ mod tests {
         pe[fixed + 8..fixed + 12].copy_from_slice(&((1u32 << 16) | 7).to_le_bytes());
         pe[fixed + 12..fixed + 16].copy_from_slice(&(104u32 << 16).to_le_bytes());
 
+        pe
+    }
+
+    #[test]
+    fn parses_synthetic_pe_version() {
+        let mut pe = synthetic_game();
+        // RT_VERSION is often not the first eight-byte directory entry.
+        pe.copy_within(0x410..0x418, 0x418);
+        pe[0x40e] = 2;
+        pe[0x410] = 3;
+        assert!(pe_version_from_bytes(&pe[..0x51a]).is_none());
         let ver = pe_version_from_bytes(&pe).expect("should parse synthetic PE");
         assert_eq!(ver.major, 1);
         assert_eq!(ver.minor, 7);
