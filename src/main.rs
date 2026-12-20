@@ -25,6 +25,11 @@ mod config;
 mod download;
 #[path = "str-headless/mod.rs"]
 mod headless;
+#[cfg(all(unix, not(target_os = "macos")))]
+#[path = "str-game/display.rs"]
+mod display;
+#[path = "str-game/preferences.rs"]
+mod preferences;
 #[path = "str-game/input.rs"]
 mod input;
 #[path = "str-launch/mod.rs"]

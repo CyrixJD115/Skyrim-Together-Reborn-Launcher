@@ -1,7 +1,7 @@
 //! Headless CLI mode: run the same install / launch / server pipelines from a
 //! terminal, without the GUI.
 //!
-//! `str-launcher --headless install|check|input|launch|server [options]` reuses the exact
+//! `str-launcher --headless install|check|input|display|launch|server [options]` reuses the exact
 //! pipeline the GUI drives (same Params, same manifest/Undo accounting), which
 //! lets CI exercise the real install path with fixture archives. Every event
 //! is printed to stdout; the exit code is 0 on success, 1 on pipeline failure
@@ -15,20 +15,22 @@ use std::path::PathBuf;
 use crate::str_install::Event;
 
 pub const USAGE: &str = "\
-Usage: str-launcher --headless <install|check|input|launch|server> [options]
+Usage: str-launcher --headless <install|check|input|display|launch|server> [options]
 
 Commands:
   install    Detect Skyrim, download (or use offline archives) and install
              Skyrim Together Reborn with the full platform setup.
   check      Inspect launch readiness without changing game files.
   input      Set keyboard and mouse mode, enable controller or restore backup.
+  display    Set the Proton display mode (Linux only).
   launch     Launch Skyrim Together with the configured compatibility tool.
   server     Download and install the dedicated server (Nexus, falling back
              to the official GitHub release).
 
 Options:
   --json                   Print the check report as JSON
-  --mode <MODE>            Input command only: keyboard, controller or restore
+  --mode <MODE>            Input: keyboard, controller or restore
+                           Display: fullscreen, borderless, keep or restore
   --game-dir <PATH>        Skyrim Special Edition folder containing SkyrimSE.exe
                            (default: saved profile, then auto-detect)
   --profile <NAME>         Config profile to use (default: the active one)
@@ -46,6 +48,8 @@ pub enum Command {
     Launch,
     Check,
     Input,
+    #[cfg(all(unix, not(target_os = "macos")))]
+    Display,
     Server,
 }
 
@@ -61,6 +65,8 @@ pub struct Args {
     pub proton: Option<String>,
     pub json: bool,
     pub mode: Option<crate::input::Action>,
+    #[cfg(all(unix, not(target_os = "macos")))]
+    pub display: Option<crate::display::Action>,
 }
 
 /// Parse the arguments after `--headless`. Pure and unit-tested; errors carry
@@ -70,16 +76,20 @@ pub fn parse_args<I: Iterator<Item = String>>(args: I) -> Result<Args, String> {
     let mut items = args.peekable();
     let command = items
         .next()
-        .ok_or("missing command (install|check|input|launch|server)")?;
+        .ok_or("missing command (install|check|input|display|launch|server)")?;
     out.command = match command.as_str() {
         "install" => Command::Install,
         "launch" => Command::Launch,
         "check" => Command::Check,
         "input" => Command::Input,
+        #[cfg(all(unix, not(target_os = "macos")))]
+        "display" => Command::Display,
+        #[cfg(not(all(unix, not(target_os = "macos"))))]
+        "display" => return Err("Proton display mode is only available on Linux.".into()),
         "server" => Command::Server,
         other => {
             return Err(format!(
-                "unknown command \"{other}\" (expected install|check|input|launch|server)"
+                "unknown command \"{other}\" (expected install|check|input|display|launch|server)"
             ))
         }
     };
@@ -105,6 +115,14 @@ pub fn parse_args<I: Iterator<Item = String>>(args: I) -> Result<Args, String> {
                 out.offline_server = Some(PathBuf::from(take_value("offline-server")?))
             }
             "--json" if out.command == Command::Check => out.json = true,
+            #[cfg(all(unix, not(target_os = "macos")))]
+            "--mode" if out.command == Command::Display => {
+                use crate::display::{Action, Mode};
+                out.display = Some(match take_value("mode")?.as_str() {
+                    "restore" => Action::Restore,
+                    name => Action::Select(Mode::parse(name)?),
+                });
+            }
             "--mode" if out.command == Command::Input => {
                 use crate::input::Action;
                 out.mode = Some(match take_value("mode")?.as_str() {
@@ -120,6 +138,10 @@ pub fn parse_args<I: Iterator<Item = String>>(args: I) -> Result<Args, String> {
     }
     if out.command == Command::Input && out.mode.is_none() {
         return Err("input needs --mode keyboard, controller or restore".into());
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
+    if out.command == Command::Display && out.display.is_none() {
+        return Err("display needs --mode fullscreen, borderless, keep or restore".into());
     }
     Ok(out)
 }
@@ -212,6 +234,12 @@ pub async fn run_with_dirs(args: Args, dirs: &crate::paths::AppDirs) -> Result<(
             } else {
                 Err("Some readiness checks failed.".into())
             }
+        }
+        #[cfg(all(unix, not(target_os = "macos")))]
+        Command::Display => {
+            let params = build_params(&args, dirs, &cfg)?;
+            println!("{}", args.display.ok_or("Missing display mode")?.run(&params.game_dir)?);
+            Ok(())
         }
         Command::Input => {
             let params = build_params(&args, dirs, &cfg)?;
@@ -551,6 +579,30 @@ mod tests {
         assert_eq!(std::fs::read(game.join("Data/SkyrimTogether.esp")).unwrap(), b"esp");
         let manifest = crate::config::InstallManifest::load(&game);
         assert!(manifest.files.iter().any(|f| f == "SkyrimTogether.exe"));
+
+        #[cfg(all(unix, not(target_os = "macos")))]
+        {
+            use crate::display;
+            // Installation also prepares Steam shortcuts that bypass our Launch button.
+            assert!(display::status(&game).unwrap().contains("set to fullscreen"));
+            assert!(args(&["display"]).is_err());
+            assert!(args(&["display", "--mode", "keyboard"]).is_err());
+            for (mode, expected) in [
+                ("borderless", "set to borderless"),
+                ("restore", "changes are off"),
+                ("fullscreen", "set to fullscreen"),
+            ] {
+                let parsed = args(&["display", "--mode", mode]).unwrap();
+                run_with_dirs(parsed, &dirs).await.unwrap();
+                assert!(display::status(&game).unwrap().contains(expected));
+            }
+        }
+        #[cfg(target_os = "windows")]
+        {
+            assert!(args(&["display", "--mode", "fullscreen"]).is_err());
+            let prefs = crate::plugins::preferences_path(&game).unwrap();
+            assert_eq!(std::fs::read(prefs).unwrap(), b"[MAIN]\r\nbGamepadEnable=1\r\n");
+        }
 
         // And the game-dir validation rejects nonsense.
         let bad = args(&["install", "--game-dir", root.join("nowhere").to_str().unwrap()]).unwrap();

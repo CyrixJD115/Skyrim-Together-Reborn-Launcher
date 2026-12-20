@@ -33,6 +33,9 @@ pub(super) async fn undo_inner(params: &Params, rep: &Reporter) -> Result<(), St
     #[cfg(all(unix, not(target_os = "macos")))]
     {
         linux_setup::restore_launcher(&game_dir, rep).await;
+        if let Err(e) = crate::display::undo(&game_dir) {
+            rep.log(format!("Could not restore the original display settings. {e}")).await;
+        }
         let plan = crate::steam_entry::plan_for(
             &game_dir,
             params.steam_root.clone(),

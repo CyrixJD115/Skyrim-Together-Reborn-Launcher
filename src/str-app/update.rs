@@ -77,6 +77,19 @@ impl App {
                 self.show_checks = true;
                 Task::none()
             }
+            #[cfg(all(unix, not(target_os = "macos")))]
+            Message::DisplayMode(action) => {
+                if self.busy() {
+                    return Task::none();
+                }
+                let result = self.game_dir_or_err().and_then(|dir| action.run(&dir));
+                self.banner = Some(match result {
+                    Ok(info) => Banner::Info(info),
+                    Err(err) => Banner::Error(err),
+                });
+                self.refresh_checks();
+                Task::none()
+            }
             Message::InputMode(action) => {
                 if self.busy() {
                     return Task::none();
@@ -319,6 +332,8 @@ impl App {
                 }
             },
             Message::LaunchResult(result) => {
+                #[cfg(all(unix, not(target_os = "macos")))]
+                self.refresh_checks();
                 match result {
                     Ok(()) => self.push_log("Skyrim Together launched."),
                     Err(e) => {

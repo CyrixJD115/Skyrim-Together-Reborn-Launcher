@@ -62,9 +62,11 @@ pub fn launch_together(ctx: &LaunchContext) -> Result<(), String> {
             == Some(&ctx.proton_tool)
         && resolve_proton_path(&root, &ctx.proton_tool).is_file()
     {
+        crate::display::prepare(&ctx.game_dir)?;
         return start_steam_game(ctx);
     }
     let script = ensure_launch_script(ctx)?;
+    crate::display::prepare(&ctx.game_dir)?;
     run_script(
         &script,
         &ctx.dirs.logs.join("launch.log"),

@@ -242,6 +242,7 @@ fn check_plugins(dir: &Path) -> Result<String, String> {
 #[cfg(all(unix, not(target_os = "macos")))]
 fn linux_checks(dir: &Path, checks: &mut Vec<Check>, input: &Input<'_>) {
     use crate::steam::{self, SKYRIM_APPID};
+    checks.push(Check::result("Proton display", crate::display::status(dir)));
     let root = input
         .steam_root
         .map(Path::to_path_buf)

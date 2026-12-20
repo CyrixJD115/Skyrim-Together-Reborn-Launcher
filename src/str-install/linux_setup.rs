@@ -29,6 +29,11 @@ pub(super) async fn configure_linux(
     // Launch script (shared by the Launch button, desktop entries and —
     // in Steam-game mode — the Steam library entry itself).
     let script = write_launch_script(params, rep).await?;
+    match crate::display::prepare(game_dir) {
+        Ok(true) => rep.log("Updated Skyrim’s Proton display mode and backed up SkyrimPrefs.ini.").await,
+        Ok(false) => {}
+        Err(e) => warnings.push(format!("Could not apply the Proton display setting. {e}")),
+    }
 
     let plan = crate::steam_entry::plan_for(game_dir, steam_root, Some(script.clone()));
     // Launch integration, exactly one of the two modes.

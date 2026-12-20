@@ -80,6 +80,8 @@ pub enum Message {
     ToggleChecks,
     RefreshChecks,
     InputMode(crate::input::Action),
+    #[cfg(all(unix, not(target_os = "macos")))]
+    DisplayMode(crate::display::Action),
     ProfilePicked(usize),
     ProfileNew,
     ProfileDelete,
@@ -193,6 +195,8 @@ pub struct App {
     /// header row shows the summary either way.
     pub(crate) show_checks: bool,
     pub(crate) input_backup: bool,
+    #[cfg(all(unix, not(target_os = "macos")))]
+    pub(crate) display_backup: bool,
     pub(crate) managed: bool,
 }
 
@@ -233,6 +237,8 @@ impl App {
             checks: Vec::new(),
             show_checks: false,
             input_backup: false,
+            #[cfg(all(unix, not(target_os = "macos")))]
+            display_backup: false,
             managed: false,
         };
         (
@@ -354,6 +360,10 @@ impl App {
 
     /// Recompute the launch-readiness checklist (fast, read-only).
     pub(crate) fn refresh_checks(&mut self) {
+        #[cfg(all(unix, not(target_os = "macos")))]
+        {
+            self.display_backup = self.game_dir.as_deref().is_some_and(crate::display::has_backup);
+        }
         let proton_tool = self
             .proton_selected
             .clone()

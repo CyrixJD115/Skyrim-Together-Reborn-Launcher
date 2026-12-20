@@ -91,6 +91,27 @@ launch options. Flatpak Steam needs access to your chosen library.
   a multiplayer script using Skyrim's 489830 prefix. Both modes share Data
   and settings. Launching Skyrim directly does not remove deployed files.
 
+### Fullscreen under Proton
+
+Close Skyrim and select **Launch Together** in 0.2.1 to fix a windowed
+launch. If you usually start from Steam or a desktop shortcut, select
+**Client → Proton display → Fullscreen** once before using the shortcut.
+No reinstall is needed for this fix.
+
+Install and Launch Together apply fullscreen by default in the selected
+library's 489830 prefix. The launcher sets `bFull Screen=1` and
+`bBorderless=0` in the `[Display]` section of SkyrimPrefs.ini. It keeps
+your resolution, graphics and input settings. The base game shares this file.
+
+- **Borderless** switches to a borderless window at the configured resolution.
+- **Keep Current** stops automatic display changes for this prefix.
+- **Restore Display** restores only the two flags from the first backup,
+  `SkyrimPrefs.ini.str-launcher-display-backup`, and turns automatic changes off.
+
+Steam and desktop shortcuts read the saved settings directly. If Skyrim
+resets them, use **Launch Together** again. Check for conflicting windowed
+launch options or display mods if the game still opens in a window.
+
 ## Host a server
 
 Use **Server → Use Offline ZIP** to select the same STR ZIP, then **Install
@@ -130,6 +151,12 @@ str-launcher --headless install --offline-str str.zip --offline-al addresslibrar
 str-launcher --headless input --mode keyboard
 str-launcher --headless input --mode controller
 str-launcher --headless input --mode restore
+# Linux only
+str-launcher --headless display --mode fullscreen
+str-launcher --headless display --mode borderless
+str-launcher --headless display --mode keep
+str-launcher --headless display --mode restore
+# Both platforms
 str-launcher --headless launch
 str-launcher --headless server --offline-server str.zip
 str-launcher --headless --help

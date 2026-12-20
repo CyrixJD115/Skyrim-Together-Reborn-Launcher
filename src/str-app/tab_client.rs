@@ -70,12 +70,47 @@ pub fn client_tab(app: &App) -> Element<'_, Message> {
         page = page.push(preflight);
     }
     if app.game_dir.is_some() {
+        #[cfg(all(unix, not(target_os = "macos")))]
+        {
+            page = page.push(display_card(app));
+        }
         page = page.push(input_card(app));
     }
     if let Some(log) = activity_log(app) {
         page = page.push(log);
     }
     page.into()
+}
+
+#[cfg(all(unix, not(target_os = "macos")))]
+fn display_card(app: &App) -> Element<'_, Message> {
+    use crate::display::{Action, Mode};
+    let status = app
+        .checks
+        .iter()
+        .find(|check| check.label == "Proton display")
+        .map(|check| check.detail.as_str())
+        .unwrap_or_default();
+    let mut controls = row![].spacing(8);
+    for (label, action) in [
+        ("FULLSCREEN", Action::Select(Mode::Fullscreen)),
+        ("BORDERLESS", Action::Select(Mode::Borderless)),
+        ("KEEP CURRENT", Action::Select(Mode::Keep)),
+        ("RESTORE DISPLAY", Action::Restore),
+    ] {
+        if action == Action::Restore && !app.display_backup {
+            continue;
+        }
+        let msg = Message::DisplayMode(action);
+        controls = controls
+            .push(secondary_btn(label, msg.clone()).on_press_maybe((!app.busy()).then_some(msg)));
+    }
+    card(column![
+        section_title("Proton display"),
+        muted(status),
+        controls.wrap(),
+        muted("Close Skyrim before switching. Keep Current stops automatic changes. Skyrim and multiplayer share the display mode. Your resolution stays the same."),
+    ])
 }
 
 fn input_card(app: &App) -> Element<'_, Message> {

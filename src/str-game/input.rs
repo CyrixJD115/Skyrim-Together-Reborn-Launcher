@@ -1,6 +1,5 @@
 //! Explicit input mode changes for Skyrim. Never switch devices during install.
-use std::fs;
-use std::io::Write;
+use crate::preferences::{self, prefs, Ini};
 use std::path::{Path, PathBuf};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -11,14 +10,7 @@ pub enum Action {
 }
 
 fn backup_path(path: &Path) -> PathBuf {
-    let mut name = path.as_os_str().to_owned();
-    name.push(".str-launcher-backup");
-    PathBuf::from(name)
-}
-
-fn prefs(game: &Path) -> Result<PathBuf, String> {
-    crate::plugins::preferences_path(game)
-        .ok_or_else(|| "SkyrimPrefs.ini is missing. Start Skyrim normally, reach the main menu and exit, then refresh.".into())
+    preferences::backup_path(path, ".str-launcher-backup")
 }
 
 pub fn has_backup(game: &Path) -> bool {
@@ -28,195 +20,26 @@ pub fn has_backup(game: &Path) -> bool {
 pub fn status(game: &Path) -> Result<String, String> {
     let path = prefs(game)?;
     let ini = Ini::load(&path)?;
-    Ok(match ini.setting()? {
+    Ok(match ini.flag("MAIN", "bGamepadEnable")? {
         Some(true) => "Controller enabled. A connected or virtual gamepad can take over keyboard and mouse input.",
         Some(false) => "Keyboard and mouse selected. Skyrim’s controller input is off.",
         None => "Default input mode. Select keyboard and mouse if Skyrim shows controller prompts.",
     }.into())
 }
 
-/// Keep the original BOM, non-ASCII bytes, spacing, inline comments and
-/// line endings. Only ASCII syntax is interpreted in legacy code pages.
-struct Ini {
-    text: String,
-    bom: &'static [u8],
-}
-
-impl Ini {
-    fn load(path: &Path) -> Result<Self, String> {
-        let bytes = fs::read(path).map_err(|e| format!("Read {}: {e}", path.display()))?;
-        if bytes.is_empty() || bytes.starts_with(&[0xfe, 0xff]) {
-            return Err(
-                "Empty or unsupported SkyrimPrefs.ini. Run Skyrim once to regenerate it.".into(),
-            );
-        }
-        if let Some(data) = bytes.strip_prefix(&[0xff, 0xfe]) {
-            if data.len() % 2 != 0 {
-                return Err("Truncated UTF-16 SkyrimPrefs.ini".into());
-            }
-            let words = data
-                .chunks_exact(2)
-                .map(|b| u16::from_le_bytes([b[0], b[1]]))
-                .collect::<Vec<_>>();
-            let text = String::from_utf16(&words).map_err(|e| e.to_string())?;
-            return Ok(Self {
-                text,
-                bom: &[0xff, 0xfe],
-            });
-        }
-        if bytes.contains(&0) {
-            return Err("Unknown SkyrimPrefs.ini encoding. The file was left unchanged.".into());
-        }
-        let bom: &'static [u8] = if bytes.starts_with(b"\xef\xbb\xbf") {
-            b"\xef\xbb\xbf"
-        } else {
-            b""
-        };
-        Ok(Self {
-            text: bytes[bom.len()..].iter().copied().map(char::from).collect(),
-            bom,
-        })
-    }
-
-    fn bytes(&self) -> Vec<u8> {
-        let mut bytes = self.bom.to_vec();
-        if self.bom == [0xff, 0xfe] {
-            bytes.extend(self.text.encode_utf16().flat_map(u16::to_le_bytes));
-        } else {
-            bytes.extend(self.text.chars().map(|c| c as u8));
-        }
-        bytes
-    }
-
-    fn setting(&self) -> Result<Option<bool>, String> {
-        let mut found = None;
-        let mut main = false;
-        for line in self.text.lines() {
-            if let Some(active) = section(line) {
-                main = active;
-            } else if main {
-                if let Some(value) = value(line) {
-                    if found.is_some() {
-                        return Err("Multiple bGamepadEnable entries in [MAIN]. Keep only one before changing input.".into());
-                    }
-                    found =
-                        Some(match value {
-                            "1" => true,
-                            "0" => false,
-                            _ => return Err(
-                                "Expected bGamepadEnable=0 or 1 in [MAIN]. Check SkyrimPrefs.ini."
-                                    .into(),
-                            ),
-                        });
-                }
-            }
-        }
-        Ok(found)
-    }
-
-    fn set(&mut self, enabled: bool) {
-        let number = if enabled { "1" } else { "0" };
-        let eol = if self.text.contains("\r\n") {
-            "\r\n"
-        } else {
-            "\n"
-        };
-        let mut insert = None;
-        let mut main = false;
-        let mut offset = 0;
-        for line in self.text.split_inclusive('\n') {
-            if let Some(active) = section(line) {
-                main = active;
-                if main {
-                    insert = Some(offset + line.len())
-                }
-            } else if main {
-                if let Some(old) = value(line) {
-                    let start =
-                        offset + line.len() - line.split_once('=').unwrap().1.trim_start().len();
-                    self.text.replace_range(start..start + old.len(), number);
-                    return;
-                }
-            }
-            offset += line.len();
-        }
-        let pos = insert.unwrap_or(self.text.len());
-        let mut add = String::new();
-        if !self.text[..pos].ends_with('\n') {
-            add.push_str(eol);
-        }
-        if insert.is_none() {
-            add.push_str(&format!("[MAIN]{eol}"));
-        }
-        add.push_str(&format!("bGamepadEnable={number}{eol}"));
-        self.text.insert_str(pos, &add);
-    }
-}
-
-fn section(line: &str) -> Option<bool> {
-    let header = line.trim_start().strip_prefix('[')?.split_once(']')?.0;
-    Some(header.trim().eq_ignore_ascii_case("MAIN"))
-}
-
-fn value(line: &str) -> Option<&str> {
-    let (key, value) = line.split_once('=')?;
-    key.trim()
-        .eq_ignore_ascii_case("bGamepadEnable")
-        .then(|| value.split([';', '#']).next().unwrap_or_default().trim())
-}
-
 pub fn apply(game: &Path, action: Action) -> Result<String, String> {
     let path = prefs(game)?;
     let backup = backup_path(&path);
-    let target = path.canonicalize().map_err(|e| e.to_string())?;
-    if target
-        .metadata()
-        .map_err(|e| e.to_string())?
-        .permissions()
-        .readonly()
-    {
-        return Err(
-            "SkyrimPrefs.ini is read-only. Close Skyrim and check file permissions.".into(),
-        );
-    }
-    let mut ini = Ini::load(&target)?;
-    let current = ini.setting()?;
-    let original = ini.bytes();
     if action == Action::Restore {
-        let mut saved = Ini::load(&backup)?;
-        if let Some(enabled) = saved.setting()? {
-            // The game may have saved new graphics/audio settings since the fix.
-            ini.set(enabled);
-        } else {
-            let bytes = saved.bytes();
-            saved.set(current.ok_or("Input setting has already been removed.")?);
-            if saved.bytes() != original {
-                return Err(format!(
-                    "Other settings changed since the backup. Review {} before restoring manually.",
-                    backup.display()
-                ));
-            }
-            crate::paths::atomic_write(&target, &bytes)?;
-            return Ok("Original input defaults restored.".into());
-        }
-    } else {
-        let enabled = action == Action::Controller;
-        if current == Some(enabled) {
-            return Ok("Skyrim already uses this input setting.".into());
-        }
-        if !backup.try_exists().map_err(|e| e.to_string())? {
-            let mut tmp = tempfile::NamedTempFile::new_in(path.parent().unwrap())
-                .map_err(|e| e.to_string())?;
-            tmp.write_all(&original)
-                .map_err(|e| format!("Input backup failed: {e}"))?;
-            tmp.persist_noclobber(&backup)
-                .map_err(|e| format!("Input backup failed: {e}"))?;
-        } else {
-            Ini::load(&backup)?.setting()?;
-        }
-        ini.set(enabled);
+        preferences::restore(&path, &backup, "MAIN", &["bGamepadEnable"])?;
+    } else if !preferences::update(
+        &path,
+        &backup,
+        "MAIN",
+        &[("bGamepadEnable", action == Action::Controller)],
+    )? {
+        return Ok("Skyrim already uses this input setting.".into());
     }
-    crate::paths::atomic_write(&target, &ini.bytes())?;
     Ok(format!(
         "{} Start Skyrim again to apply the change. Backup saved at {}",
         match action {
@@ -231,6 +54,7 @@ pub fn apply(game: &Path, action: Action) -> Result<String, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::fs;
 
     fn fixture(bytes: &[u8]) -> (tempfile::TempDir, PathBuf, PathBuf) {
         let root = tempfile::tempdir().unwrap();
@@ -269,9 +93,21 @@ mod tests {
         ] {
             let (_dir, game, path) = fixture(before);
             apply(&game, Action::Keyboard).unwrap();
-            assert_eq!(Ini::load(&path).unwrap().setting().unwrap(), Some(false));
+            assert_eq!(
+                Ini::load(&path)
+                    .unwrap()
+                    .flag("MAIN", "bGamepadEnable")
+                    .unwrap(),
+                Some(false)
+            );
             apply(&game, Action::Controller).unwrap();
-            assert_eq!(Ini::load(&path).unwrap().setting().unwrap(), Some(true));
+            assert_eq!(
+                Ini::load(&path)
+                    .unwrap()
+                    .flag("MAIN", "bGamepadEnable")
+                    .unwrap(),
+                Some(true)
+            );
             apply(&game, Action::Restore).unwrap();
             assert_eq!(fs::read(path).unwrap(), before);
         }
@@ -285,7 +121,13 @@ mod tests {
             .collect();
         let (_dir, game, path) = fixture(&bytes);
         apply(&game, Action::Keyboard).unwrap();
-        assert_eq!(Ini::load(&path).unwrap().setting().unwrap(), Some(false));
+        assert_eq!(
+            Ini::load(&path)
+                .unwrap()
+                .flag("MAIN", "bGamepadEnable")
+                .unwrap(),
+            Some(false)
+        );
         apply(&game, Action::Restore).unwrap();
         assert_eq!(fs::read(path).unwrap(), bytes);
     }
