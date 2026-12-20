@@ -235,7 +235,11 @@ fn check_plugins(dir: &Path) -> Result<String, String> {
     let path = plugins::primary_plugins_txt_path(dir).ok_or("Cannot locate the active profile.")?;
     let text = std::fs::read_to_string(&path)
         .map_err(|e| format!("{} ({e}). Install to create the list.", path.display()))?;
-    plugins::validate_plugins_text(&text, &plugins::STR_PLUGINS.map(String::from))?;
+    plugins::validate_plugins_text(
+        &text,
+        &plugins::STR_PLUGINS.map(String::from),
+        plugins::implicit_resource_pack(dir),
+    )?;
     Ok(format!("Recommended order enabled in {}", path.display()))
 }
 
@@ -316,6 +320,39 @@ fn linux_checks(dir: &Path, checks: &mut Vec<Check>, input: &Input<'_>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn skyrim_ccc_can_supply_only_the_installed_resource_pack() {
+        use std::fs;
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path().join("steamapps/common/Skyrim Special Edition");
+        fs::create_dir_all(dir.join("Data")).unwrap();
+        let list = plugins::primary_plugins_txt_path(&dir).unwrap();
+        fs::create_dir_all(list.parent().unwrap()).unwrap();
+        let together = "*SkyrimTogether.esp\r\n*SkyrimTogetherQuestPatches.esp\r\n";
+        fs::write(&list, together).unwrap();
+        let catalog = dir.join("skyrim.CCC");
+        fs::write(&catalog, "\u{feff}_resourcepack.ESL\r\nOther.esl\r\n").unwrap();
+        assert!(check_plugins(&dir).is_err());
+        fs::write(dir.join("Data/_ResourcePack.esl"), b"pack").unwrap();
+        assert!(check_plugins(&dir).is_ok());
+        assert_eq!(fs::read_to_string(&list).unwrap(), together);
+        fs::write(&list, format!("*_ResourcePack.esl\n{together}")).unwrap();
+        assert!(check_plugins(&dir).is_ok());
+        for invalid in [
+            format!("{together}*Extra.esp\n"),
+            "*SkyrimTogetherQuestPatches.esp\n*SkyrimTogether.esp".into(),
+            "*SkyrimTogether.esp".into(),
+        ] {
+            fs::write(&list, invalid).unwrap();
+            assert!(check_plugins(&dir).is_err());
+        }
+        fs::write(&list, together).unwrap();
+        fs::write(&catalog, "#_ResourcePack.esl\n_ResourcePack.esl.bak\n").unwrap();
+        assert!(check_plugins(&dir).is_err());
+        fs::remove_file(&catalog).unwrap();
+        assert!(check_plugins(&dir).is_err());
+    }
 
     #[test]
     fn missing_plugins_cannot_pass_as_a_pluginless_release() {

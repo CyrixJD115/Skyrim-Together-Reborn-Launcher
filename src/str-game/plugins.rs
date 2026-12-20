@@ -4,12 +4,9 @@
 //! `SkyrimTogetherQuestPatches.esp` which must be active, and its client
 //! rejects any install whose loaded plugin list is not exactly the vanilla
 //! set plus those two (the "not purely vanilla" dialog). We mirror that set:
-//! any line matching a `SkyrimTogether*` plugin is forced active (`*` prefix)
-//! and appended if missing, `_ResourcePack.esl` (a base-game file since
-//! runtime 1.6.x — no STR esp masters it, so the game would never load it on
-//! its own) is ensured as well, and when no Plugins.txt exists yet — a fresh
-//! Proton prefix only gets one after the game's first run — Install writes a
-//! canonical one so the very first launch already loads the right set.
+//! Install writes the required entries in order, including `_ResourcePack.esl`
+//! for builds that need an explicit entry. Skyrim can remove implicit entries
+//! from Plugins.txt when it rewrites the list on exit.
 //!
 //! Recent game versions read the list from `%LOCALAPPDATA%\Skyrim Special
 //! Edition`, older ones from `Documents\My Games\Skyrim Special Edition`, so
@@ -79,15 +76,34 @@ pub fn plugins_path(dir: &std::path::Path) -> std::path::PathBuf {
     existing_child(dir, "Plugins.txt")
 }
 
+/// Skyrim loads installed entries from Skyrim.ccc before Plugins.txt.
+/// A missing or unreadable catalogue still requires the explicit entry.
+pub fn implicit_resource_pack(game: &Path) -> bool {
+    let pack = "_ResourcePack.esl";
+    existing_child(&game.join("Data"), pack).is_file()
+        && std::fs::read(existing_child(game, "Skyrim.ccc")).is_ok_and(|bytes| {
+            String::from_utf8_lossy(&bytes).lines().any(|line| {
+                line.trim_start_matches('\u{feff}').trim().eq_ignore_ascii_case(pack)
+            })
+        })
+}
+
 /// Validate active optional plugins. The five official masters load implicitly.
-pub fn validate_plugins_text(text: &str, str_plugins: &[String]) -> Result<(), String> {
-    let required: Vec<&str> = std::iter::once("_ResourcePack.esl")
-        .chain(str_plugins.iter().map(String::as_str)).collect();
+pub fn validate_plugins_text(
+    text: &str,
+    str_plugins: &[String],
+    implicit_pack: bool,
+) -> Result<(), String> {
     let active: Vec<&str> = text.lines()
         .map(|l| l.trim().trim_start_matches('\u{feff}'))
         .filter_map(|l| l.strip_prefix('*').map(str::trim))
         .filter(|p| !BASE_PLUGINS[..5].iter().any(|b| p.eq_ignore_ascii_case(b)))
         .collect();
+    let pack = "_ResourcePack.esl";
+    let explicit_pack = active.iter().any(|p| p.eq_ignore_ascii_case(pack));
+    let required: Vec<&str> = std::iter::once(pack)
+        .filter(|_| !implicit_pack || explicit_pack)
+        .chain(str_plugins.iter().map(String::as_str)).collect();
     if active.len() == required.len() && active.iter().zip(&required).all(|(a,b)| a.eq_ignore_ascii_case(b)) {
         Ok(())
     } else {
@@ -198,21 +214,21 @@ mod tests {
     fn repairs_order_duplicates_and_inactive_entries_idempotently() {
         let required = vec!["_ResourcePack.esl".into(), "SkyrimTogether.esp".into(), "SkyrimTogetherQuestPatches.esp".into()];
         let mut text = "*SkyrimTogetherQuestPatches.esp\nSkyrimTogether.esp\n*_ResourcePack.esl\n*SkyrimTogether.esp\n".to_string();
-        assert!(validate_plugins_text(&text, &required[1..]).is_err());
+        assert!(validate_plugins_text(&text, &required[1..], false).is_err());
         update_plugins_text(&mut text, &required);
-        assert!(validate_plugins_text(&text, &required[1..]).is_ok());
+        assert!(validate_plugins_text(&text, &required[1..], false).is_ok());
         let once = text.clone();
         update_plugins_text(&mut text, &required);
         assert_eq!(text, once);
         text.push_str("*OtherMod.esp\n");
-        assert!(validate_plugins_text(&text, &required[1..]).is_err());
+        assert!(validate_plugins_text(&text, &required[1..], false).is_err());
     }
 
     #[test]
     fn inactive_or_missing_required_plugin_is_not_ready() {
         let required = vec!["SkyrimTogether.esp".into(), "SkyrimTogetherQuestPatches.esp".into()];
-        assert!(validate_plugins_text("*_ResourcePack.esl\nSkyrimTogether.esp\n*SkyrimTogetherQuestPatches.esp\n", &required).is_err());
-        assert!(validate_plugins_text("*SkyrimTogether.esp\n*SkyrimTogetherQuestPatches.esp\n", &required).is_err());
+        assert!(validate_plugins_text("*_ResourcePack.esl\nSkyrimTogether.esp\n*SkyrimTogetherQuestPatches.esp\n", &required, false).is_err());
+        assert!(validate_plugins_text("*SkyrimTogether.esp\n*SkyrimTogetherQuestPatches.esp\n", &required, false).is_err());
     }
 
     #[test]

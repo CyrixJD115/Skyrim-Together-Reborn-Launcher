@@ -53,7 +53,9 @@ community Proton setup. The setup guide recommends Steam.
 Some earlier versions copied only the client folder, leaving both ESP files,
 scripts, meshes and behaviors out of Data. Reinstall repairs those files and
 enables the two official plugins after _ResourcePack.esl. Extra active plugins
-are reported and left for you to review.
+are reported and left for you to review. If Skyrim.ccc already lists the
+installed _ResourcePack.esl, the readiness check accepts its absence from
+Plugins.txt. Skyrim can [load it automatically](https://github.com/Ortham/libloadorder/issues/43).
 
 ## Mouse and keyboard recovery
 
@@ -78,6 +80,25 @@ install and uninstall. The launcher leaves Steam Input mappings alone.
   menu. Some versions of Proton intercept F3. See the
   [SteamDeckSTR guide](https://github.com/Cyphs/SteamDeckSTR) for Linux notes.
 
+### When a submenu scrolls by itself
+
+1. Close Skyrim. In **Client → Test Menu Input**, leave the pointer over the
+   launcher and take your hands off the controls for five seconds. This counts
+   navigation presses (arrows, WASD positions and Page Up/Down), key repeats and
+   vertical scroll events in the launcher. A single wheel motion can send several
+   events. Switching windows cancels the test. Results stay in memory.
+2. If numbers rise, try a different mouse, check for a held key and quit input
+   remappers one at a time. On Windows, **Test Controllers** opens
+   [Game Controllers](https://support.logi.com/hc/en-au/articles/360023179034-Access-the-Windows-Game-Controllers-test-page).
+   Select a device and open **Properties → Test**. Look for movement at rest.
+3. A quiet launcher test can miss game-specific inputs. Compare the same
+   submenu using **Launch Skyrim** and **Launch Together** before connecting.
+   Both use the installed game files. On Windows, close STR Launcher and run
+   SkyrimTogether.exe directly with Steam open to isolate the launcher.
+   If the issue persists in both games, disconnect gamepads, try **Keyboard +
+   Mouse**, and check custom Steam Input layouts. **Restore Input** undoes the
+   launcher preference change.
+
 ## Linux and Steam Deck
 
 GE-Proton10-34 is the default. Wine 11 builds can close STR 1.8 at startup.
@@ -93,7 +114,7 @@ launch options. Flatpak Steam needs access to your chosen library.
 
 ### Fullscreen under Proton
 
-Close Skyrim and select **Launch Together** in 0.2.1 to fix a windowed
+Close Skyrim and select **Launch Together** in 0.2.1 or newer to fix a windowed
 launch. If you usually start from Steam or a desktop shortcut, select
 **Client → Proton display → Fullscreen** once before using the shortcut.
 No reinstall is needed for this fix.

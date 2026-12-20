@@ -11,6 +11,22 @@ use crate::platform::PlatformResult;
 /// a terminal window now that the app itself is a GUI-subsystem binary.
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
+/// Open the built-in Game Controllers panel only on explicit request.
+pub fn open_controller_test() -> PlatformResult<()> {
+    let system = std::env::var_os("SystemRoot")
+        .map(PathBuf::from)
+        .filter(|dir| dir.is_absolute())
+        .ok_or("Could not locate Windows. Press Win + R and run joy.cpl.")?
+        .join("System32");
+    Command::new(system.join("control.exe"))
+        .arg(system.join("joy.cpl"))
+        .current_dir(system)
+        .creation_flags(CREATE_NO_WINDOW)
+        .spawn()
+        .map(|_| ())
+        .map_err(|e| format!("Could not open Game Controllers ({e}). Press Win + R and run joy.cpl."))
+}
+
 /// Steam install roots discovered through the Windows registry.
 pub fn steam_roots() -> Vec<PathBuf> {
     use winreg::enums::{HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE};

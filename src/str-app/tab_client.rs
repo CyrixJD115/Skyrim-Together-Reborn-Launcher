@@ -134,13 +134,33 @@ fn input_card(app: &App) -> Element<'_, Message> {
         .find(|c| c.label == "Input")
         .map(|c| c.detail.as_str())
         .unwrap_or_default();
-    card(column![
+    let test = Message::MenuTest(super::menu_test::Signal::Toggle);
+    let label = if app.menu_test.running() {
+        "CANCEL TEST"
+    } else {
+        "TEST MENU INPUT"
+    };
+    controls = controls
+        .push(secondary_btn(label, test.clone()).on_press_maybe((!app.busy()).then_some(test)));
+    #[cfg(target_os = "windows")]
+    {
+        let enabled = !app.busy() && !app.menu_test.running();
+        controls = controls.push(
+            secondary_btn("TEST CONTROLLERS", Message::TestControllers)
+                .on_press_maybe(enabled.then_some(Message::TestControllers)),
+        );
+    }
+    let content = column![
         section_title("Mouse, keyboard & controller"),
         muted(status),
         controls.wrap(),
-        muted("Close Skyrim before switching. The first change backs up SkyrimPrefs.ini. Keyboard mode disables gamepad input, including Steam Deck controls."),
-        muted("Lost control during a quest? Close the overlay with F2 or Right Ctrl. In STR 1.8.4, try F3 → Restore player controls. Proton can intercept F3."),
-    ])
+        muted(app.menu_test.instructions()),
+    ];
+    #[cfg(target_os = "windows")]
+    let content = content.push(muted("For gamepads, open Test Controllers and select a device → Properties → Test. Look for movement at rest."));
+    card(content
+        .push(muted("Close Skyrim before switching. The first change backs up SkyrimPrefs.ini. Keyboard mode disables gamepad input, including Steam Deck controls."))
+        .push(muted("Lost control during a quest? Close the overlay with F2 or Right Ctrl. In STR 1.8.4, try F3 → Restore player controls. Proton can intercept F3.")))
 }
 
 /// The launch-readiness checklist as a collapsible section: collapsed it is

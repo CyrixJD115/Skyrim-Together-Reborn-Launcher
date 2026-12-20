@@ -877,7 +877,11 @@ mod tests {
         std::fs::rename(&primary, &lower).unwrap();
         enable_plugins(&params, &rep, &data).await.unwrap();
         assert!(!primary.exists());
-        assert!(plugins::validate_plugins_text(&std::fs::read_to_string(lower).unwrap(), &["SkyrimTogether.esp".into()]).is_ok());
+        assert!(plugins::validate_plugins_text(
+            &std::fs::read_to_string(lower).unwrap(),
+            &["SkyrimTogether.esp".into()],
+            false,
+        ).is_ok());
         rx.close();
         std::fs::remove_dir_all(root).unwrap();
     }

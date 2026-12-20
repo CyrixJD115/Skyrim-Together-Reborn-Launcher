@@ -56,6 +56,18 @@ impl App {
     }
 
     pub fn update(&mut self, message: Message) -> Task<Message> {
+        if matches!(
+            message,
+            Message::TabSelected(_)
+                | Message::LaunchTogether
+                | Message::LaunchVanilla
+                | Message::Install
+                | Message::Undo
+                | Message::Detect
+                | Message::InputMode(_)
+        ) {
+            self.menu_test = Default::default();
+        }
         if self.busy()
             && matches!(
                 message,
@@ -72,6 +84,19 @@ impl App {
         }
         match message {
             Message::Noop => Task::none(),
+            Message::MenuTest(signal) => {
+                if self.tab == super::Tab::Client && !self.busy() {
+                    self.menu_test.update(signal, std::time::Instant::now());
+                }
+                Task::none()
+            }
+            #[cfg(target_os = "windows")]
+            Message::TestControllers => {
+                if let Err(e) = crate::platform::windows::open_controller_test() {
+                    self.banner = Some(Banner::Error(e));
+                }
+                Task::none()
+            }
             Message::RefreshChecks => {
                 self.refresh_probe();
                 self.show_checks = true;

@@ -118,6 +118,7 @@ fn main() -> iced::Result {
         std::process::exit(code);
     }
     iced::application(app::boot, app::update, app::view)
+        .subscription(app::subscription)
         .title(title)
         .theme(dark_theme)
         .font(include_bytes!("../assets/fonts/Cinzel-Regular.ttf").as_slice())

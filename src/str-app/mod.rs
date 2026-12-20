@@ -4,6 +4,7 @@
 //! shell: header, banner, progress) plus [`tab_client`], [`tab_server`],
 //! [`tab_info`] and [`tab_settings`], built on [`widgets`] primitives.
 
+mod menu_test;
 mod tab_client;
 mod tab_info;
 mod tab_server;
@@ -13,6 +14,7 @@ mod view;
 mod widgets;
 
 pub use view::view;
+pub use menu_test::subscription;
 
 /// Free entry points for the iced program builder.
 pub fn boot() -> (App, Task<Message>) {
@@ -80,6 +82,9 @@ pub enum Message {
     ToggleChecks,
     RefreshChecks,
     InputMode(crate::input::Action),
+    MenuTest(menu_test::Signal),
+    #[cfg(target_os = "windows")]
+    TestControllers,
     #[cfg(all(unix, not(target_os = "macos")))]
     DisplayMode(crate::display::Action),
     ProfilePicked(usize),
@@ -195,6 +200,7 @@ pub struct App {
     /// header row shows the summary either way.
     pub(crate) show_checks: bool,
     pub(crate) input_backup: bool,
+    pub(crate) menu_test: menu_test::Test,
     #[cfg(all(unix, not(target_os = "macos")))]
     pub(crate) display_backup: bool,
     pub(crate) managed: bool,
@@ -237,6 +243,7 @@ impl App {
             checks: Vec::new(),
             show_checks: false,
             input_backup: false,
+            menu_test: menu_test::Test::default(),
             #[cfg(all(unix, not(target_os = "macos")))]
             display_backup: false,
             managed: false,

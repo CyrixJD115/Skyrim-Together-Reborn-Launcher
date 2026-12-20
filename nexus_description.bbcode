@@ -26,6 +26,8 @@ Find Skyrim, install the matching client and Address Library, and check your set
 
 If Skyrim shows controller prompts, quit the game and choose [b]Client → Keyboard + Mouse[/b]. This disables gamepad input, including Deck controls. Choose Controller to re-enable it or Restore Input to recover your original setting. The first edit backs up SkyrimPrefs.ini. If controls stop working mid-quest, STR 1.8.4 also offers F3 → Restore player controls. Proton can intercept F3.
 
+If a submenu scrolls by itself, close Skyrim, click [b]Client → Test Menu Input[/b] and keep your hands off the controls for five seconds. This checks for navigation keys and scrolling inside the launcher. Windows users can open [b]Test Controllers[/b], select a device and check Properties → Test for movement at rest.
+
 [b]Linux and Steam Deck[/b]
 
 If Skyrim opens in a window, close it and use [b]Launch Together[/b]. For Steam or desktop shortcuts, choose [b]Client → Proton display → Fullscreen[/b] once. This keeps your resolution. [b]Keep Current[/b] stops automatic changes. [b]Restore Display[/b] restores the previous display mode.
@@ -52,6 +54,7 @@ GE-Proton10-34 is the default. Wine 11 builds can close STR 1.8 at startup. Repl
 [b]Changelog[/b]
 
 [list]
+[*][b]v0.2.2[/b] — Adds menu input diagnostics and recognizes _ResourcePack.esl when Skyrim.ccc loads it automatically.
 [*][b]v0.2.1[/b] — Fixes windowed launches under Proton and adds reversible display controls.
 [*][b]v0.2.0[/b] — Reinstall once to restore missing multiplayer files. Adds version checks, reversible mouse and keyboard settings, Proton fixes, server updates and build IDs.
 [*][b]v0.1.0[/b] — Initial release: one-click install, readiness checklist, Launch Together, full Undo, offline mode, Linux GE-Proton handling and Steam library integration.
